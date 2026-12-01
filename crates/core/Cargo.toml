@@ -1,0 +1,18 @@
+[package]
+name = "macpack-core"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+age = "0.12"
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tar = "0.4"
+walkdir = "2"
+zstd = "0.13"
+
+[dev-dependencies]
+tempfile = "3"

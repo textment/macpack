@@ -1,0 +1,5 @@
+/target
+.idea/
+.bkit/
+tmp/
+.DS_Store

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Vim 'desert' 색 구성을 본뜬 테마 (MacPack 뷰어용) -->
+<plist version="1.0">
+<dict>
+  <key>name</key><string>Desert</string>
+  <key>settings</key>
+  <array>
+    <dict><key>settings</key><dict>
+      <key>background</key><string>#333333</string>
+      <key>foreground</key><string>#FFFFFF</string>
+      <key>caret</key><string>#F0E68C</string>
+      <key>selection</key><string>#6B8E23</string>
+    </dict></dict>
+    <dict><key>scope</key><string>comment</string><key>settings</key><dict><key>foreground</key><string>#87CEEB</string></dict></dict>
+    <dict><key>scope</key><string>constant, string</string><key>settings</key><dict><key>foreground</key><string>#FFA0A0</string></dict></dict>
+    <dict><key>scope</key><string>variable, entity.name, support.function, entity.other.attribute-name</string><key>settings</key><dict><key>foreground</key><string>#98FB98</string></dict></dict>
+    <dict><key>scope</key><string>keyword, storage.modifier</string><key>settings</key><dict><key>foreground</key><string>#F0E68C</string></dict></dict>
+    <dict><key>scope</key><string>meta.preprocessor, keyword.control.import, punctuation.definition.directive</string><key>settings</key><dict><key>foreground</key><string>#CD5C5C</string></dict></dict>
+    <dict><key>scope</key><string>storage.type, support.type, entity.name.type, entity.name.tag</string><key>settings</key><dict><key>foreground</key><string>#BDB76B</string></dict></dict>
+    <dict><key>scope</key><string>constant.character.escape, punctuation.section, keyword.operator</string><key>settings</key><dict><key>foreground</key><string>#FFDEAD</string></dict></dict>
+  </array>
+</dict>
+</plist>

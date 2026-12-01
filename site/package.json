@@ -1,0 +1,13 @@
+{
+  "name": "macpack-site",
+  "private": true,
+  "scripts": {
+    "build": "cp ../crates/app/assets/icon.png public/icon.png && tailwindcss -i src/input.css -o public/style.css --minify",
+    "dev": "cp ../crates/app/assets/icon.png public/icon.png && tailwindcss -i src/input.css -o public/style.css --watch"
+  },
+  "devDependencies": {
+    "@tailwindcss/cli": "^4.1.0",
+    "tailwindcss": "^4.1.0",
+    "wrangler": "^4.0.0"
+  }
+}

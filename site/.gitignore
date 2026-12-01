@@ -1,0 +1,4 @@
+node_modules/
+.wrangler/
+public/style.css
+public/icon.png

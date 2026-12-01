@@ -1,0 +1,18 @@
+[package]
+name = "macpack"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+
+# 실행 파일 이름 = macOS 메뉴 막대 앱 이름 (cargo run 처럼 번들 없이 실행할 때)
+[[bin]]
+name = "MacPack"
+path = "src/main.rs"
+
+[dependencies]
+macpack-core = { path = "../core" }
+gpui = "0.2.2"
+dirs = "5"
+# gpui 가 이미 쓰는 버전 (고정폭 글꼴 목록 조회용)
+core-text = "21"
+syntect = { version = "5", default-features = false, features = ["default-fancy"] }

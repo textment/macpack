@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- 콘셉트: 설정 파일(>_)을 담아 테이프로 봉한 이삿짐 상자 + 자물쇠 = 암호화 백업 -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5B9BFF"/>
+      <stop offset="1" stop-color="#2450C8"/>
+    </linearGradient>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#E9B676"/>
+      <stop offset="1" stop-color="#C98B4A"/>
+    </linearGradient>
+    <linearGradient id="lid" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#F6D09C"/>
+      <stop offset="1" stop-color="#E2AA68"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFDA6B"/>
+      <stop offset="1" stop-color="#EE920A"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+
+  <!-- 그림자 -->
+  <ellipse cx="512" cy="812" rx="300" ry="34" fill="#0B1E5C" opacity="0.35"/>
+  <!-- 상자 몸통 -->
+  <rect x="262" y="440" width="500" height="370" rx="34" fill="url(#body)"/>
+  <!-- 뚜껑 -->
+  <rect x="232" y="360" width="560" height="120" rx="30" fill="url(#lid)"/>
+  <rect x="262" y="480" width="500" height="16" fill="#B07638" opacity="0.45"/>
+  <!-- 테이프 -->
+  <rect x="470" y="360" width="84" height="200" fill="#FBEBCF"/>
+  <rect x="470" y="545" width="84" height="15" fill="#C98B4A" opacity="0.35"/>
+
+  <!-- 라벨: >_ (dotfile·터미널) -->
+  <rect x="322" y="590" width="300" height="160" rx="26" fill="#1C2440"/>
+  <path d="M378 630 L428 670 L378 710" fill="none" stroke="#7CE38B" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M458 712 L548 712" stroke="#E8ECF8" stroke-width="22" stroke-linecap="round"/>
+
+  <!-- 자물쇠 배지 -->
+  <circle cx="752" cy="738" r="118" fill="#FFFFFF"/>
+  <circle cx="752" cy="738" r="100" fill="url(#gold)"/>
+  <path d="M712 732 V700 a40 40 0 0 1 80 0 V732" fill="none" stroke="#FFFFFF" stroke-width="20" stroke-linecap="round"/>
+  <rect x="694" y="722" width="116" height="82" rx="16" fill="#FFFFFF"/>
+  <circle cx="752" cy="756" r="12" fill="#EE920A"/>
+  <rect x="746" y="760" width="12" height="24" rx="5" fill="#EE920A"/>
+</svg>

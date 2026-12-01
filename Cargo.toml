@@ -1,0 +1,5 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/app"]
+# Linux 등 비-macOS 환경에서도 core 만 빌드/테스트할 수 있게 한다.
+default-members = ["crates/core"]

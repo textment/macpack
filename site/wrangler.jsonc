@@ -1,0 +1,7 @@
+{
+  "name": "macpack-site",
+  "compatibility_date": "2026-11-01",
+  "assets": { "directory": "./public" },
+  // textment.com 이 Cloudflare DNS 에 있으면 배포 때 DNS 레코드·인증서를 자동으로 만든다.
+  "routes": [{ "pattern": "macpack.textment.com", "custom_domain": true }]
+}
