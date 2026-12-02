@@ -19,6 +19,7 @@
     </a>
     <nav class="flex items-center gap-5 text-sm text-zinc-600 dark:text-zinc-400">
       <a href="#features" class="hidden hover:text-zinc-900 sm:inline dark:hover:text-white" data-en="Features">기능</a>
+      <a href="#install" class="hidden hover:text-zinc-900 sm:inline dark:hover:text-white" data-en="Install">설치</a>
       <a href="#how" class="hidden hover:text-zinc-900 sm:inline dark:hover:text-white" data-en="How to use">사용법</a>
       <a href="#security" class="hidden hover:text-zinc-900 sm:inline dark:hover:text-white" data-en="Security">보안</a>
       <a href="https://github.com/textment/macpack" aria-label="GitHub" class="hover:text-zinc-900 dark:hover:text-white"><svg viewBox="0 0 16 16" class="size-5" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg></a>
@@ -31,10 +32,6 @@
       <img src="icon.png" alt="MacPack" class="mx-auto size-32 drop-shadow-xl">
       <h1 class="mt-8 text-4xl font-bold tracking-tight text-balance sm:text-5xl" data-en="Pack your Mac setup into one file.">Mac 설정, 파일 하나로 챙기세요.</h1>
       <p class="mx-auto mt-5 max-w-2xl text-lg text-zinc-600 text-balance dark:text-zinc-400" data-en="Back up SSH keys, .zshrc, .vimrc, git, VS Code and Claude Code settings into a single encrypted archive — and restore them on your new Mac.">SSH 키, .zshrc, .vimrc, git·VS Code·Claude Code 설정을 골라 암호화된 파일 하나로 백업하고, 새 Mac에서 그대로 복원합니다.</p>
-      <div class="mt-9 flex flex-wrap justify-center gap-3">
-        <a id="download" href="https://github.com/textment/macpack/releases/latest" class="rounded-lg bg-blue-600 px-5 py-3 font-medium text-white shadow hover:bg-blue-500" data-en="Download for macOS">macOS용 다운로드</a>
-        <a href="#how" class="rounded-lg border border-zinc-300 px-5 py-3 font-medium hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-900" data-en="How to use">사용법</a>
-      </div>
     </section>
 
     <section id="features" class="bg-zinc-50 py-20 dark:bg-zinc-900/50">
@@ -66,17 +63,36 @@
       </div>
     </section>
 
-    <section id="how" class="mx-auto max-w-5xl px-4 py-20">
-      <h2 class="text-center text-3xl font-bold" data-en="How to use">사용법</h2>
-
-      <h3 class="mt-16 text-center text-2xl font-bold" data-en="Back up">백업</h3>
-      <div data-en='<img src="backup-en.png" alt="MacPack backup screen" class="shot">'><img src="backup.png" alt="MacPack backup screen" class="shot"></div>
-
-      <h3 class="mt-24 text-center text-2xl font-bold" data-en="Restore">복원</h3>
-      <div data-en='<img src="restore-en.png" alt="MacPack restore screen" class="shot">'><img src="restore.png" alt="MacPack restore screen" class="shot"></div>
+    <section id="install" class="mx-auto max-w-5xl px-4 py-20">
+      <h2 class="text-center text-3xl font-bold" data-en="Install">설치</h2>
+      <div class="mt-12 grid grid-cols-1 gap-6 sm:grid-cols-2">
+        <article class="card">
+          <h3>Homebrew</h3>
+          <pre class="mt-4 overflow-x-auto rounded-lg bg-zinc-900 p-4 text-sm text-zinc-100"><code>brew tap textment/tap
+brew trust --cask textment/tap/macpack
+brew install --cask macpack</code></pre>
+        </article>
+        <article class="card">
+          <h3 data-en="Direct download">직접 다운로드</h3>
+          <p data-en="Open the DMG and drag MacPack into the Applications folder.">DMG 파일을 열고 MacPack 을 응용 프로그램(Applications) 폴더로 끌어다 놓으세요.</p>
+          <a href="https://github.com/textment/macpack/releases/latest" class="mt-5 inline-block rounded-lg bg-blue-600 px-5 py-3 font-medium text-white shadow hover:bg-blue-500" data-en="Download DMG">DMG 다운로드</a>
+        </article>
+      </div>
     </section>
 
-    <section id="security" class="bg-zinc-50 py-20 dark:bg-zinc-900/50">
+    <section id="how" class="bg-zinc-50 py-20 dark:bg-zinc-900/50">
+      <div class="mx-auto max-w-5xl px-4">
+        <h2 class="text-center text-3xl font-bold" data-en="How to use">사용법</h2>
+
+        <h3 class="mt-16 text-center text-2xl font-bold" data-en="Back up">백업</h3>
+        <div data-en='<img src="backup-en.png" alt="MacPack backup screen" class="shot">'><img src="backup.png" alt="MacPack backup screen" class="shot"></div>
+
+        <h3 class="mt-24 text-center text-2xl font-bold" data-en="Restore">복원</h3>
+        <div data-en='<img src="restore-en.png" alt="MacPack restore screen" class="shot">'><img src="restore.png" alt="MacPack restore screen" class="shot"></div>
+      </div>
+    </section>
+
+    <section id="security" class="py-20">
       <div class="mx-auto max-w-3xl px-4">
         <h2 class="text-3xl font-bold" data-en="Security">보안</h2>
         <p class="mt-6 text-zinc-600 dark:text-zinc-400" data-en="We never send your data anywhere.">어떠한 데이터도 외부로 보내지 않습니다.</p>
