@@ -1,0 +1,28 @@
+# main push·PR 마다 macOS 에서 core 테스트 + 앱 빌드가 되는지만 확인한다.
+# 서명·공증·배포는 여기서 하지 않는다 — Mac 에서 make dist 후 gh release create 로 직접 올린다.
+# 러너 키체인엔 Developer ID 인증서가 없어 bundle.sh 가 ad-hoc 서명으로 넘어가므로 Secrets 가 필요 없다.
+name: build
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["site/**", "**.md"]
+  pull_request:
+    branches: [main]
+    paths-ignore: ["site/**", "**.md"]
+  workflow_dispatch:
+
+jobs:
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test
+      - run: make app
+      # .app 은 폴더라 그대로 올리면 실행 권한·심볼릭 링크가 깨진다 → ditto 로 zip
+      - run: ditto -c -k --keepParent target/release/MacPack.app target/release/MacPack.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MacPack-${{ github.sha }}
+          path: target/release/MacPack.zip
