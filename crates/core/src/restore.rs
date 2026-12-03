@@ -33,6 +33,8 @@ pub struct RestoreResult {
     pub restored: usize,
     pub skipped: usize,
     pub moved_aside: usize,
+    /// 쓰지 못해 건너뛴 경로 (권한 없음, 연결 안 된 디스크 등). 나머지는 계속 복원한다.
+    pub failed: Vec<crate::backup::Skipped>,
     /// `Library/Preferences` 의 plist 를 복원했다 → cfprefsd 캐시 때문에 로그아웃 권장.
     pub prefs_restored: bool,
 }
@@ -120,6 +122,32 @@ pub fn extract_file(archive: &Path, passphrase: Option<&SecretString>, rel: &str
     bail!("{}", trf(M::NotInArchive, &[&rel]))
 }
 
+/// 아카이브에서 항목(`rel` 파일 또는 폴더 전체)을 `dest` 로 꺼낸다 (Finder 에서 보기용). HOME 에는 쓰지 않는다.
+/// `dest` 에 있던 것은 지우고 새로 꺼낸다.
+pub fn extract_tree(archive: &Path, passphrase: Option<&SecretString>, rel: &str, dest: &Path) -> Result<()> {
+    let _ = fs::remove_dir_all(dest).or_else(|_| fs::remove_file(dest));
+    let mut ar = tar::Archive::new(open_tar_stream(archive, passphrase)?);
+    ar.set_preserve_permissions(true);
+    let mut found = false;
+    for entry in ar.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.into_owned();
+        let Ok(sub) = path.strip_prefix(rel) else { continue };
+        ensure_safe_relative(&path)?;
+        // 항목 자신은 dest 그대로 (빈 경로를 join 하면 끝에 / 가 붙는다)
+        let target = if sub.as_os_str().is_empty() { dest.to_path_buf() } else { dest.join(sub) };
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        entry.unpack(&target)?;
+        found = true;
+    }
+    if !found {
+        bail!("{}", trf(M::NotInArchive, &[&rel]));
+    }
+    Ok(())
+}
+
 pub fn restore(archive: &Path, home: &Path, opts: &RestoreOptions) -> Result<RestoreResult> {
     // 매니페스트에서 허용 경로 집합을 먼저 만든다. (tar 만 믿지 않음)
     let manifest = read_manifest(archive, opts.passphrase.as_ref())?;
@@ -151,37 +179,60 @@ pub fn restore(archive: &Path, home: &Path, opts: &RestoreOptions) -> Result<Res
         {
             continue;
         }
-        let dest = home.join(&rel);
-        let kind = entry.header().entry_type();
-
-        if kind.is_dir() {
-            fs::create_dir_all(&dest)?;
-            continue;
-        }
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if dest.symlink_metadata().is_ok() {
-            match opts.conflict {
-                Conflict::Skip => {
-                    res.skipped += 1;
-                    continue;
-                }
-                Conflict::BackupExisting => {
-                    let mut aside = dest.as_os_str().to_owned();
-                    aside.push(format!(".macpack-bak-{ts}"));
-                    fs::rename(&dest, PathBuf::from(aside))?;
-                    res.moved_aside += 1;
-                }
-                Conflict::Overwrite => {
-                    fs::remove_file(&dest)?;
-                }
+        let dest = crate::catalog::source_path(home, &rel.to_string_lossy());
+        // 쓰기 실패(권한 등)는 그 파일만 건너뛰고 기록한다. 아카이브 읽기 실패는 위에서 그대로 에러.
+        match unpack_one(&mut entry, &dest, opts.conflict, &ts) {
+            Ok(Unpacked::Dir) => {}
+            Ok(Unpacked::Skipped) => res.skipped += 1,
+            Ok(Unpacked::File { moved_aside }) => {
+                res.restored += 1;
+                res.moved_aside += moved_aside as usize;
+                res.prefs_restored |= is_pref_plist(&rel);
             }
+            Err(reason) => res.failed.push(crate::backup::Skipped { path: dest, reason }),
         }
-        // unpack 은 모드(0600 등)를 보존한다. 경로는 위에서 검증했고 dest 는 home 아래.
-        entry.unpack(&dest)?;
-        res.restored += 1;
-        res.prefs_restored |= is_pref_plist(&rel);
     }
     Ok(res)
+}
+
+enum Unpacked {
+    Dir,
+    Skipped,
+    File { moved_aside: bool },
+}
+
+/// 아카이브 항목 하나를 `dest` 에 쓴다.
+fn unpack_one<R: Read>(entry: &mut tar::Entry<R>, dest: &Path, conflict: Conflict, ts: &str) -> std::result::Result<Unpacked, String> {
+    let e = |e: std::io::Error| e.to_string();
+    // `/Volumes/<디스크>` 가 없으면 연결 안 된 외장 디스크: 만들면 디스크가 아닌 가짜 폴더가 되므로 건너뜀
+    if let Ok(sub) = dest.strip_prefix("/Volumes") {
+        if let Some(disk) = sub.components().next() {
+            if !Path::new("/Volumes").join(disk).exists() {
+                return Err(tr(M::DiskNotMounted).to_string());
+            }
+        }
+    }
+    if entry.header().entry_type().is_dir() {
+        fs::create_dir_all(dest).map_err(e)?;
+        return Ok(Unpacked::Dir);
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(e)?;
+    }
+    let mut moved_aside = false;
+    if dest.symlink_metadata().is_ok() {
+        match conflict {
+            Conflict::Skip => return Ok(Unpacked::Skipped),
+            Conflict::BackupExisting => {
+                let mut aside = dest.as_os_str().to_owned();
+                aside.push(format!(".macpack-bak-{ts}"));
+                fs::rename(dest, PathBuf::from(aside)).map_err(e)?;
+                moved_aside = true;
+            }
+            Conflict::Overwrite => fs::remove_file(dest).map_err(e)?,
+        }
+    }
+    // unpack 은 모드(0600 등)를 보존한다. 경로는 호출 전에 검증했고 dest 는 home 아래 (홈 밖 사용자 지정 항목은 / 아래).
+    entry.unpack(dest).map_err(e)?;
+    Ok(Unpacked::File { moved_aside })
 }

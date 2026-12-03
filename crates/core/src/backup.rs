@@ -1,6 +1,6 @@
 //! 백업: 선택 항목 → tar → zstd → (선택) age 암호화.
 
-use crate::catalog::{brew_bin, is_generated, Item, BREWFILE_ID, KEYCHAIN_ID, SIGNING_ID};
+use crate::catalog::{brew_bin, is_generated, Item, BREWFILE_ID, SIGNING_ID};
 use crate::manifest::{Manifest, ManifestItem, MANIFEST_NAME};
 use anyhow::{Context, Result};
 use age::secrecy::SecretString;
@@ -10,16 +10,27 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-/// 백업에 넣을 항목인가: .DS_Store(Finder 메타데이터)와 사용자가 뺀 경로는 제외.
-fn keep(e: &walkdir::DirEntry, home: &Path, exclude: &HashSet<PathBuf>) -> bool {
-    e.file_name() != ".DS_Store" && e.path().strip_prefix(home).map_or(true, |r| !exclude.contains(r))
+/// 원본 경로 `p`(항목 원본 `abs` 아래)의 아카이브 안 경로: 항목 rel_path + 하위 경로.
+fn arc_rel(item: &Item, abs: &Path, p: &Path) -> PathBuf {
+    match p.strip_prefix(abs) {
+        Ok(sub) if !sub.as_os_str().is_empty() => Path::new(item.rel_path).join(sub),
+        _ => PathBuf::from(item.rel_path), // 항목 자신 (키체인은 원본 이름 대신 별도 이름)
+    }
+}
+
+/// 백업에 넣을 항목인가: .DS_Store(Finder 메타데이터)와 사용자가 뺀 경로(아카이브 경로)는 제외.
+fn keep(e: &walkdir::DirEntry, item: &Item, abs: &Path, exclude: &HashSet<PathBuf>) -> bool {
+    e.file_name() != ".DS_Store" && !exclude.contains(&arc_rel(item, abs, e.path()))
 }
 
 /// 백업될 일반 파일 크기 합 (압축 전, `backup` 과 같은 제외 기준). 백업 전 확인용.
 pub fn backup_size(home: &Path, items: &[Item], exclude: &HashSet<PathBuf>) -> u64 {
     items
         .iter()
-        .flat_map(|i| WalkDir::new(i.abs_path(home)).follow_links(false).into_iter().filter_entry(|e| keep(e, home, exclude)))
+        .flat_map(|i| {
+            let abs = i.abs_path(home);
+            WalkDir::new(&abs).follow_links(false).into_iter().filter_entry(move |e| keep(e, i, &abs, exclude))
+        })
         .flatten()
         .filter(|e| e.file_type().is_file())
         .filter_map(|e| e.metadata().ok())
@@ -43,6 +54,7 @@ pub struct BackupResult {
     pub skipped: Vec<Skipped>,
 }
 
+#[derive(Debug, Clone)]
 pub struct Skipped {
     pub path: PathBuf,
     pub reason: String,
@@ -167,7 +179,7 @@ fn write_tar_zst<W: Write>(
     let mut count = 0usize;
 
     for item in items {
-        // 생성 항목만 임시 폴더 기준, 나머지는 HOME 기준. 아카이브 내 경로는 둘 다 rel_path.
+        // 생성 항목만 임시 폴더 기준, 나머지는 HOME(홈 밖 항목은 /) 기준. 아카이브 내 경로는 모두 rel_path 아래.
         let home = match (is_generated(item.id), roots.gen_dir) {
             (true, Some(d)) => d,
             (true, None) => continue,
@@ -181,7 +193,7 @@ fn write_tar_zst<W: Write>(
         let walk = WalkDir::new(&abs)
             .follow_links(false)
             .into_iter()
-            .filter_entry(|e| keep(e, home, exclude));
+            .filter_entry(|e| keep(e, item, &abs, exclude));
         for entry in walk {
             // 원본 쪽 읽기 실패(권한 등)는 건너뛰고 기록한다. 아카이브 쓰기 실패는 그대로 에러.
             let entry = match entry {
@@ -192,11 +204,7 @@ fn write_tar_zst<W: Write>(
                     continue;
                 }
             };
-            let rel = if item.id == KEYCHAIN_ID {
-                PathBuf::from(item.rel_path) // 원본 이름 대신 별도 이름으로 저장
-            } else {
-                entry.path().strip_prefix(home)?.to_path_buf()
-            };
+            let rel = arc_rel(item, &abs, entry.path());
             let ft = entry.file_type();
             // 소켓(ssh-agent 등), FIFO, 디바이스 파일은 아카이브할 수 없고 백업 가치도 없다.
             if !(ft.is_dir() || ft.is_file() || ft.is_symlink()) {

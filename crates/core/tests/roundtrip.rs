@@ -376,3 +376,91 @@ fn signing_p12_is_generated_sensitive_and_beside_keychain() {
     // 사용 중인 키체인 파일과 겹치지 않는 이름
     assert_eq!(it.rel_path, "Library/Keychains/MacPack-identities.p12");
 }
+
+#[test]
+fn custom_item_outside_home_roundtrip() {
+    use macpack_core::catalog::{archive_rel, custom_item};
+    let home = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let ext = tempfile::tempdir().unwrap(); // 홈 밖 폴더
+    let dir = ext.path().join("conf");
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    fs::write(dir.join("a.txt"), "A").unwrap();
+    fs::write(dir.join("sub/skip.txt"), "S").unwrap();
+
+    let rel = archive_rel(home.path(), &dir).unwrap();
+    assert!(rel.starts_with(".macpack-root/"));
+    let item = custom_item(&rel, "");
+    assert_eq!(item.label, dir.display().to_string());
+    assert!(item.exists(home.path()));
+    let exclude = [Path::new(&rel).join("sub/skip.txt")].into_iter().collect();
+    let r = backup(home.path(), &[item], &BackupOptions { output_dir: out.path().into(), passphrase: None, exclude }).unwrap();
+    assert_eq!(r.file_count, 1);
+
+    // 원래 절대 경로로 복원되고, 홈에는 아무것도 생기지 않는다
+    fs::remove_dir_all(&dir).unwrap();
+    let res = restore(&r.path, home.path(), &opts(None, Conflict::BackupExisting)).unwrap();
+    assert_eq!(res.restored, 1);
+    assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "A");
+    assert!(!dir.join("sub/skip.txt").exists());
+    assert!(!home.path().join(".macpack-root").exists());
+}
+
+#[test]
+fn unwritable_destination_is_skipped_and_rest_restored() {
+    use macpack_core::catalog::{archive_rel, custom_item};
+    let home = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let ext = tempfile::tempdir().unwrap();
+    setup_home(home.path());
+    let dir = ext.path().join("locked/conf");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("a.txt"), "A").unwrap();
+
+    let mut items = pick(home.path(), &["zshrc"]);
+    items.push(custom_item(&archive_rel(home.path(), &dir).unwrap(), ""));
+    let r = backup(home.path(), &items, &BackupOptions { output_dir: out.path().into(), passphrase: None, exclude: Default::default() }).unwrap();
+
+    // 새 Mac 흉내: 원래 경로가 없고 상위 폴더에 쓸 수 없다
+    fs::remove_dir_all(ext.path().join("locked")).unwrap();
+    fs::set_permissions(ext.path(), fs::Permissions::from_mode(0o500)).unwrap();
+    fs::remove_file(home.path().join(".zshrc")).unwrap();
+    let res = restore(&r.path, home.path(), &opts(None, Conflict::BackupExisting));
+    fs::set_permissions(ext.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let res = res.unwrap();
+
+    assert_eq!(res.restored, 1);
+    assert_eq!(fs::read_to_string(home.path().join(".zshrc")).unwrap(), "export A=1\n");
+    assert!(!res.failed.is_empty());
+    assert!(res.failed.iter().all(|f| f.path.starts_with(ext.path())));
+}
+
+#[test]
+fn extract_tree_copies_item_without_touching_home() {
+    use macpack_core::catalog::{archive_rel, custom_item};
+    use macpack_core::restore::extract_tree;
+    let home = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let ext = tempfile::tempdir().unwrap();
+    let view = tempfile::tempdir().unwrap();
+    let dir = ext.path().join("conf");
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    fs::write(dir.join("a.txt"), "A").unwrap();
+    fs::write(dir.join("sub/b.txt"), "B").unwrap();
+    let rel = archive_rel(home.path(), &dir).unwrap();
+    let r = backup(home.path(), &[custom_item(&rel, "")], &BackupOptions { output_dir: out.path().into(), passphrase: Some(SecretString::from("pw".to_string())), exclude: Default::default() }).unwrap();
+
+    let dest = view.path().join("conf");
+    fs::create_dir_all(&dest).unwrap();
+    fs::write(dest.join("stale"), "old").unwrap();
+    extract_tree(&r.path, Some(&SecretString::from("pw".to_string())), &rel, &dest).unwrap();
+    assert_eq!(fs::read_to_string(dest.join("a.txt")).unwrap(), "A");
+    assert_eq!(fs::read_to_string(dest.join("sub/b.txt")).unwrap(), "B");
+    assert!(!dest.join("stale").exists());
+    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+    // 파일 하나짜리
+    let file = view.path().join("one.txt");
+    extract_tree(&r.path, Some(&SecretString::from("pw".to_string())), &format!("{rel}/a.txt"), &file).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "A");
+    assert!(extract_tree(&r.path, Some(&SecretString::from("pw".to_string())), "nope", &file).is_err());
+}

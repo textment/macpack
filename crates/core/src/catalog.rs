@@ -44,7 +44,8 @@ pub struct Item {
     pub id: &'static str,
     pub label: &'static str,
     pub category: Category,
-    /// HOME 기준 상대 경로 (파일 또는 디렉터리)
+    /// 아카이브 안 경로 = HOME 기준 상대 경로 (파일 또는 디렉터리).
+    /// 홈 밖 경로는 `ROOT_DIR/<절대 경로>` (`source_path` 참고).
     pub rel_path: &'static str,
     /// 비밀키·토큰 등 민감 정보 포함 여부 (UI 경고 + 암호화 권장)
     pub sensitive: bool,
@@ -53,7 +54,11 @@ pub struct Item {
 impl Item {
     /// 백업할 원본 경로. 키체인만 아카이브 이름(rel_path)과 다르다.
     pub fn abs_path(&self, home: &Path) -> PathBuf {
-        home.join(if self.id == KEYCHAIN_ID { KEYCHAIN_SRC } else { self.rel_path })
+        if self.id == KEYCHAIN_ID {
+            home.join(KEYCHAIN_SRC)
+        } else {
+            source_path(home, self.rel_path)
+        }
     }
     /// 백업할 게 있는지. 빈 폴더는 없는 것으로 본다.
     /// .DS_Store 는 백업에서 빼므로 셈하지 않는다 (Finder 로 열기만 해도 생긴다).
@@ -240,10 +245,39 @@ pub fn brew_bin() -> Option<PathBuf> {
         .find(|p| p.exists())
 }
 
-/// 사용자 정의 항목 id 접두사 (`custom:<HOME 기준 경로>`)
+/// 사용자 정의 항목 id 접두사 (`custom:<아카이브 경로>`)
 pub const CUSTOM_PREFIX: &str = "custom:";
 
-/// 사용자가 추가한 경로(HOME 기준)를 항목으로. 이름이 비면 `~/<경로>` 를 라벨로.
+/// 홈 밖 경로를 아카이브에 담는 폴더: `/Library/Foo` → `.macpack-root/Library/Foo`.
+pub const ROOT_DIR: &str = ".macpack-root";
+
+/// 아카이브 경로 → 실제 경로. `ROOT_DIR/..` 는 `/` 아래, 나머지는 HOME 아래.
+pub fn source_path(home: &Path, rel: &str) -> PathBuf {
+    match Path::new(rel).strip_prefix(ROOT_DIR) {
+        Ok(abs) => Path::new("/").join(abs),
+        Err(_) => home.join(rel),
+    }
+}
+
+/// 실제 경로 → 아카이브 경로 (`source_path` 의 반대). 상대 경로·`..` 가 든 경로는 None.
+pub fn archive_rel(home: &Path, p: &Path) -> Option<String> {
+    let rel = match p.strip_prefix(home) {
+        Ok(r) => r.to_path_buf(),
+        Err(_) => Path::new(ROOT_DIR).join(p.strip_prefix("/").ok().filter(|a| !a.as_os_str().is_empty())?),
+    };
+    crate::paths::ensure_safe_relative(&rel).ok()?;
+    rel.to_str().map(str::to_string)
+}
+
+/// 화면에 보일 경로: `~/foo` 또는 `/Library/foo`.
+pub fn display_path(rel: &str) -> String {
+    match Path::new(rel).strip_prefix(ROOT_DIR) {
+        Ok(abs) => format!("/{}", abs.display()),
+        Err(_) => format!("~/{rel}"),
+    }
+}
+
+/// 사용자가 추가한 경로(아카이브 경로)를 항목으로. 이름이 비면 `display_path` 를 라벨로.
 /// 민감 여부는 알 수 없어 표시하지 않는다 (암호화는 백업 옵션으로 따로 켜고 끈다).
 /// ponytail: Item 이 &'static str 라 문자열을 leak 한다. 이름 입력 때 글자마다 불리지만 수십 바이트라 무시,
 /// 커지면 Item 을 SharedString 으로.
@@ -252,7 +286,7 @@ pub fn custom_item(rel: &str, name: &str) -> Item {
     let name = name.trim();
     Item {
         id: leak(format!("{CUSTOM_PREFIX}{rel}")),
-        label: leak(if name.is_empty() { format!("~/{rel}") } else { name.to_string() }),
+        label: leak(if name.is_empty() { display_path(rel) } else { name.to_string() }),
         category: Category::Custom,
         rel_path: leak(rel.to_string()),
         sensitive: false,
@@ -280,4 +314,27 @@ pub fn detect(home: &Path) -> Vec<Item> {
         .into_iter()
         .filter(|i| i.exists(home) || (i.id == BREWFILE_ID && has_brew) || (i.id == SIGNING_ID && has_signing))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_rel_roundtrip() {
+        let home = Path::new("/Users/me");
+        let inside = archive_rel(home, Path::new("/Users/me/.config/x")).unwrap();
+        assert_eq!(inside, ".config/x");
+        let outside = archive_rel(home, Path::new("/Library/Fonts/a.ttf")).unwrap();
+        assert_eq!(outside, ".macpack-root/Library/Fonts/a.ttf");
+        for rel in [&inside, &outside] {
+            assert_eq!(archive_rel(home, &source_path(home, rel)).as_deref(), Some(rel.as_str()));
+        }
+        assert_eq!(display_path(&outside), "/Library/Fonts/a.ttf");
+        assert_eq!(display_path(&inside), "~/.config/x");
+        assert!(archive_rel(home, home).is_none());
+        assert!(archive_rel(home, Path::new("/")).is_none());
+        assert!(archive_rel(home, Path::new("/a/../b")).is_none());
+        assert!(archive_rel(home, Path::new("rel")).is_none());
+    }
 }

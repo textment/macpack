@@ -9,7 +9,7 @@ use gpui::{
 };
 use macpack_core::{
     backup::{backup, backup_size, generate, BackupOptions},
-    catalog::{category_of, custom_item, default_catalog, detect, export_app_installed, export_guide, label_of, Category, Item, is_generated, CUSTOM_PREFIX},
+    catalog::{archive_rel, category_of, custom_item, display_path, source_path, default_catalog, detect, export_app_installed, export_guide, label_of, Category, Item, is_generated, CUSTOM_PREFIX},
     paths::ensure_safe_relative,
     selection,
     i18n::{set_lang, tr, trf, Lang, M},
@@ -94,6 +94,10 @@ struct MacPack {
     lock_status: SharedString,
     /// 탭별 상태 메시지 (상태표시줄은 현재 탭 것만 표시)
     backup_status: SharedString,
+    /// 마지막 백업 완료 메시지와 파일: 상태줄이 이 메시지일 때 Finder 버튼을 보인다
+    backup_done: Option<(SharedString, PathBuf)>,
+    /// 잠금 화면에서 '암호 힌트'를 눌러 힌트를 펼쳤는지
+    show_hint: bool,
     restore_status: SharedString,
     help_status: SharedString,
     /// 도움말 사이드바에서 고른 그룹 (None = 전체)
@@ -155,6 +159,8 @@ impl MacPack {
             revealed: HashSet::new(),
             lock_status: "".into(),
             backup_status: sel_note.unwrap_or_else(|| tr(M::StatusPickItems).to_string()).into(),
+            backup_done: None,
+            show_hint: false,
             restore_status: tr(M::StatusOpenArchive).into(),
             help_status: "".into(),
             help_group: None,
@@ -178,7 +184,7 @@ impl MacPack {
         cx.notify();
     }
 
-    /// '항목 추가…': 홈 폴더 안의 파일·폴더를 골라 사용자 정의 항목으로.
+    /// '항목 추가…': 파일·폴더를 골라 사용자 정의 항목으로 (홈 밖이면 아카이브에 `.macpack-root/` 아래로).
     fn add_custom(&mut self, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -197,20 +203,19 @@ impl MacPack {
         .detach();
     }
 
-    /// 고른 경로 중 홈 안·중복 아닌 것을 추가하고, 이름·설명을 적을 수 있게 사용자 지정 그룹으로 옮긴다.
+    /// 고른 경로 중 중복 아닌 것을 추가하고, 이름·설명을 적을 수 있게 사용자 지정 그룹으로 옮긴다.
     fn add_custom_paths(&mut self, paths: Vec<PathBuf>) {
-        let (mut added, mut outside) = (0, None);
+        let (mut added, mut bad) = (0, None);
         for p in paths {
-            let rel = p.strip_prefix(&self.home).ok().and_then(|r| r.to_str()).filter(|r| ensure_safe_relative(Path::new(r)).is_ok());
-            let Some(rel) = rel else {
-                outside = Some(p);
+            let Some(rel) = archive_rel(&self.home, &p) else {
+                bad = Some(p);
                 continue;
             };
             // 이미 목록에 있는 경로(기본 항목 포함)는 건너뜀
             if self.items.iter().chain(&self.custom).any(|i| i.rel_path == rel) {
                 continue;
             }
-            let it = custom_item(rel, "");
+            let it = custom_item(&rel, "");
             self.selected.insert(it.id);
             self.custom.push(it);
             added += 1;
@@ -218,8 +223,8 @@ impl MacPack {
         save_custom(&self.custom);
         self.items = all_items(&self.home, &self.custom);
         self.backup_group = Some(Category::Custom);
-        self.backup_status = match outside {
-            Some(p) => trf(M::NotUnderHome, &[&p.display()]),
+        self.backup_status = match bad {
+            Some(p) => trf(M::CannotAddPath, &[&p.display()]),
             None => trf(M::CustomAdded, &[&added]),
         }
         .into();
@@ -243,7 +248,7 @@ impl MacPack {
         if let Some(e) = self.inputs.get(it.id) {
             return e.clone();
         }
-        let name0 = if it.label == format!("~/{}", it.rel_path) { "" } else { it.label };
+        let name0 = if it.label == display_path(it.rel_path) { "" } else { it.label };
         let name = cx.new(|cx| TextInput::new(name0, tr(M::CustomNamePh), cx));
         let id = it.id;
         cx.subscribe(&name, move |this, _, _: &input::Changed, cx| this.sync_custom(id, cx)).detach();
@@ -354,15 +359,17 @@ impl MacPack {
                         let more = if r.skipped.len() > 3 { " …" } else { "" };
                         msg += &trf(M::Skipped, &[&r.skipped.len(), &format!("{}{more}", names.join(", "))]);
                     }
-                    msg
+                    (msg, Some(r.path))
                 })
                 .map_err(|e| trf(M::Failed, &[&format!("{e:#}")]))
         });
         cx.spawn(async move |this, cx| {
-            let msg = task.await.unwrap_or_else(|e| e);
+            let (msg, file) = task.await.unwrap_or_else(|e| (e, None));
             this.update(cx, |this, cx| {
                 this.busy = false;
-                this.backup_status = msg.into();
+                let msg = SharedString::from(msg);
+                this.backup_done = file.map(|f| (msg.clone(), f));
+                this.backup_status = msg;
                 cx.notify();
             })
             .ok();
@@ -371,6 +378,25 @@ impl MacPack {
     }
 
     fn pick_archive(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(tr(M::Open).into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let path = picked.await.ok().and_then(Result::ok).flatten().and_then(|v| v.into_iter().next());
+            let Some(path) = path else { return };
+            this.update(cx, |this, cx| this.open_archive(path, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// 백업 파일을 열어 복원할 항목을 보여 준다 ('백업 파일 열기…' 또는 Finder 에서 끌어 놓기).
+    fn open_archive(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let Some((app_pw, _)) = &self.vault else { return };
         let app_pw = app_pw.clone();
         if self.busy {
@@ -379,15 +405,7 @@ impl MacPack {
         self.busy = true;
         self.restore_status = tr(M::OpeningArchive).into();
         cx.notify();
-        let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(tr(M::Open).into()),
-        });
         let task = cx.background_spawn(async move {
-            let path = picked.await.ok().and_then(Result::ok).flatten().and_then(|v| v.into_iter().next());
-            let path = path.ok_or(tr(M::Cancelled).to_string())?;
             // 앱 암호로 먼저 열어 보고, 다른 암호로 잠긴 백업(이전 Mac·암호 변경 전)이면 그때 묻는다
             let mut passphrase = is_encrypted(&path).then(|| app_pw.clone());
             let m = match read_manifest(&path, passphrase.as_ref()) {
@@ -479,6 +497,11 @@ impl MacPack {
             })
             .map_err(|e| trf(M::RestoreFailed, &[&format!("{e:#}")]))?;
             let mut msg = trf(M::RestoreDone, &[&r.restored, &r.moved_aside]);
+            if !r.failed.is_empty() {
+                let names: Vec<_> = r.failed.iter().take(3).map(|s| format!("{} ({})", s.path.display(), s.reason)).collect();
+                let more = if r.failed.len() > 3 { " …" } else { "" };
+                msg += &trf(M::RestoreFailedFiles, &[&r.failed.len(), &format!("{}{more}", names.join(", "))]);
+            }
             if r.prefs_restored {
                 msg = format!("{msg}\n{}", tr(M::RestoreLogout));
             }
@@ -541,7 +564,7 @@ impl MacPack {
             };
             let data = extract_file(&archive, pw.as_ref(), &rel).map_err(|e| trf(M::ExtractFailed, &[&format!("{e:#}")]))?;
             let Some(dest) = dest else {
-                return match highlight::view(&rel, &name, data.clone()) {
+                return match highlight::view(&display_path(&rel), &name, data.clone()) {
                     Some(v) => Ok((String::new(), Some(v))),
                     None if sensitive => Err(trf(M::Binary, &[&rel])),
                     None => open_temp_copy(&rel, &data).map(|_| (String::new(), None)),
@@ -557,6 +580,40 @@ impl MacPack {
                 match r {
                     Ok((_, Some(v))) => this.viewer = Some(v),
                     Ok((msg, None)) | Err(msg) => this.restore_status = msg.into(),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 복원 탭 사용자 지정 항목의 폴더 버튼: 아카이브의 `rel`(파일·폴더)을 백업 위치 아래 폴더에 꺼내 Finder 에서 선택해 보여 준다.
+    fn reveal_from_archive(&mut self, rel: String, cx: &mut Context<Self>) {
+        let Some(st) = &self.restore else { return };
+        if self.busy {
+            return;
+        }
+        let (archive, pw) = (st.archive.clone(), st.passphrase.clone());
+        // 백업 위치(기본 ~/Documents/MacPack) 아래 백업 이름 폴더에 꺼낸다 (macpack-….tar.zst.age → macpack-…/).
+        // 백업 파일이 읽기 전용 디스크에 있어도 되도록 백업 파일 옆이 아니라 여기.
+        let stem = archive.file_name().map_or(String::new(), |n| n.to_string_lossy().split('.').next().unwrap_or("").to_string());
+        // 점으로 시작하는 이름은 Finder 에서 숨겨지므로 앞의 점을 뗀다
+        let name = Path::new(&rel).file_name().map_or(String::new(), |n| n.to_string_lossy().trim_start_matches('.').to_string());
+        let dest = load_out_dir().join(stem).join(name);
+        self.busy = true;
+        cx.notify();
+        let task = cx.background_spawn(async move {
+            macpack_core::restore::extract_tree(&archive, pw.as_ref(), &rel, &dest)
+                .map(|_| mac::reveal_path(&dest))
+                .map_err(|e| trf(M::ExtractFailed, &[&format!("{e:#}")]))
+        });
+        cx.spawn(async move |this, cx| {
+            let r = task.await;
+            this.update(cx, |this, cx| {
+                this.busy = false;
+                if let Err(e) = r {
+                    this.restore_status = e.into();
                 }
                 cx.notify();
             })
@@ -1109,16 +1166,24 @@ impl Render for MacPack {
             .child(div().flex_1().overflow_hidden().child(body))
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .p_2()
                     .rounded_md()
                     .bg(theme::panel())
                     .text_sm()
-                    .child(match self.tab {
+                    .child(div().flex_1().min_w(px(0.)).child(match self.tab {
                         Tab::Backup => self.backup_status.clone(),
                         Tab::Restore => self.restore_status.clone(),
                         Tab::Serials => self.serials_status.clone(),
                         Tab::Help => self.help_status.clone(),
-                    }),
+                    }))
+                    // 백업 직후: 만든 백업 파일을 Finder 에서 보여 준다
+                    .when_some(
+                        self.backup_done.as_ref().filter(|(m, _)| self.tab == Tab::Backup && *m == self.backup_status),
+                        |d, (_, f)| d.child(finder_btn("reveal-backup".into(), f.clone()).flex_none()),
+                    ),
             )
             // 설정 창이 열려 있으면 메인 창을 덮어 클릭을 막고(모달), 누르면 설정 창을 앞으로
             .when(modal, |d| {
@@ -1157,11 +1222,12 @@ impl MacPack {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().text_lg().child(v.title.clone()))
-                    .child(button("viewer-save", tr(M::Save), false).on_click(cx.listener(|this, _, _, cx| {
+                    // 경로가 길면 제목만 줄이고 버튼은 늘 보이게
+                    .child(div().flex_1().min_w(px(0.)).truncate().text_lg().child(v.title.clone()))
+                    .child(button("viewer-save", tr(M::Save), false).flex_none().on_click(cx.listener(|this, _, _, cx| {
                         this.save_viewer(cx);
                     })))
-                    .child(button("viewer-close", tr(M::Close), false).on_click(cx.listener(|this, _, _, cx| {
+                    .child(button("viewer-close", tr(M::Close), false).flex_none().on_click(cx.listener(|this, _, _, cx| {
                         this.viewer = None;
                         cx.notify();
                     }))),
@@ -1235,7 +1301,7 @@ impl MacPack {
                     .pr_2()
                     .text_sm()
                     .text_color(theme::muted())
-                    .child(div().min_w(px(0.)).truncate().child(format!("~/{}", item.rel_path)))
+                    .child(div().min_w(px(0.)).truncate().child(display_path(item.rel_path)))
                     .child(fmt_size(size)),
             )
     }
@@ -1297,7 +1363,7 @@ impl MacPack {
                                 .gap_2()
                                 .opacity(0.45)
                                 .child(checkbox(false))
-                                .child(item_label(item.label.to_string(), Some(format!("~/{}", item.rel_path))))
+                                .child(item_label(item.label.to_string(), Some(display_path(item.rel_path))))
                                 .child(div().text_xs().text_color(theme::muted()).child(tr(if manual {
                                     M::NotExported
                                 } else {
@@ -1391,7 +1457,7 @@ impl MacPack {
                 for (name, _) in self.sub_files.get(id).cloned().unwrap_or_default() {
                     let rel = PathBuf::from(item.rel_path).join(&name);
                     let file_on = !self.excluded.contains(&rel);
-                    let abs = self.home.join(&rel);
+                    let abs = source_path(&self.home, &rel.to_string_lossy());
                     // 민감하지 않은 항목의 파일은 '보기'(텍스트·plist) / '열기'(바이너리).
                     let view = (!item.sensitive && abs.is_file()).then(|| {
                         let bin = *self.binary.entry(abs.clone()).or_insert_with(|| is_binary_file(&abs));
@@ -1581,6 +1647,10 @@ impl MacPack {
         cx.spawn(async move |this, cx| {
             let Some(r) = task.await else { return };
             this.update(cx, |this, cx| {
+                if r.is_ok() {
+                    // 옛 암호의 힌트는 새 암호와 맞지 않는다
+                    write_setting(HINT_FILE, None);
+                }
                 this.lock_status = match r {
                     Ok(p) => trf(M::AppPassResetDone, &[&p.display()]),
                     Err(e) => e,
@@ -1622,6 +1692,16 @@ impl MacPack {
                 button("unlock", tr(if exists { M::Unlock } else { M::SetAppPass }), true)
                     .on_click(cx.listener(|this, _, _, cx| this.unlock(cx))),
             )
+            // 설정 창에서 정한 힌트: 버튼을 눌렀을 때만 보인다
+            .when_some(read_setting(HINT_FILE).filter(|_| exists), |d, hint| {
+                d.child(mini_btn("show-hint", tr(M::PassHint)).on_click(cx.listener(|this, _, _, cx| {
+                    this.show_hint = !this.show_hint;
+                    cx.notify();
+                })))
+                .when(self.show_hint, |d| {
+                    d.child(div().max_w(px(440.)).text_sm().text_color(theme::muted()).child(trf(M::HintLabel, &[&hint])))
+                })
+            })
             .when(exists, |d| {
                 d.child(
                     mini_btn("forgot-pass", tr(M::ForgotAppPass))
@@ -1829,7 +1909,20 @@ impl MacPack {
     }
 
     fn render_restore(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut col = div().flex().flex_col().gap_3().size_full().child(
+        // Finder 에서 백업 파일을 끌어 놓아도 열린다
+        let mut col = div()
+            .id("restore-tab")
+            .flex()
+            .flex_col()
+            .gap_3()
+            .size_full()
+            .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(theme::active()))
+            .on_drop(cx.listener(|this, p: &ExternalPaths, _, cx| {
+                if let Some(path) = p.paths().first() {
+                    this.open_archive(path.clone(), cx);
+                }
+            }))
+            .child(
             div().flex().child(
                 button("pick-archive", tr(M::OpenBackupFile), false)
                     .on_click(cx.listener(|this, _, _, cx| this.pick_archive(cx))),
@@ -1912,6 +2005,18 @@ impl MacPack {
                         .when(export_guide(&it.id).is_some(), |d| {
                             d.when(it.files.len() != 1, |d| d.child(div().flex_1()))
                                 .child(guide_btn(&it.id, &it.rel_path, cx))
+                        })
+                        // 사용자 지정 항목: 백업에 든 파일·폴더를 백업 위치 아래에 꺼내 Finder 에서 보여 준다 (복원하지 않고 열어 보거나 지울 수 있게)
+                        .when(cat == Category::Custom, |d| {
+                            let rel = it.rel_path.clone();
+                            d.when(it.files.len() != 1, |d| d.child(div().flex_1())).child(
+                                icon_btn(format!("rfinder-{}", it.id), "icons/folder.svg", tr(M::OpenInFinder)).on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.reveal_from_archive(rel.clone(), cx);
+                                    },
+                                )),
+                            )
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(st) = &mut this.restore {
@@ -2094,7 +2199,7 @@ struct SettingsView {
     /// 사용자가 고른 언어 (None = 시스템 기본값)
     lang_choice: Option<Lang>,
     out_dir: PathBuf,
-    /// 사이드바에서 고른 페이지 (0 = 일반, 1 = 언어, 2 = 뷰어)
+    /// 사이드바에서 고른 페이지 (0 = 일반, 1 = 앱 암호, 2 = 언어, 3 = 뷰어)
     page: usize,
     focus: FocusHandle,
     /// 뷰어 글꼴 후보 중 이 Mac 에 설치된 것 (창을 열 때 한 번 구한다)
@@ -2105,6 +2210,8 @@ struct SettingsView {
     pass_inputs: [Entity<TextInput>; 3],
     pass_status: SharedString,
     pass_busy: bool,
+    /// 잠금 화면에 보일 암호 힌트 (바뀔 때마다 저장)
+    hint_input: Entity<TextInput>,
 }
 
 impl SettingsView {
@@ -2122,6 +2229,12 @@ impl SettingsView {
                 pass_inputs: pass_change_inputs(cx),
                 pass_status: "".into(),
                 pass_busy: false,
+                hint_input: {
+                    let hint = read_setting(HINT_FILE).unwrap_or_default();
+                    let e = cx.new(|cx| TextInput::new(&hint, tr(M::PassHintPh), cx));
+                    cx.subscribe(&e, |_, e, _: &input::Changed, cx| write_setting(HINT_FILE, Some(e.read(cx).text().trim()))).detach();
+                    e
+                },
             });
             v.read(cx).focus.focus(window);
             v
@@ -2258,7 +2371,7 @@ impl Render for SettingsView {
                     .on_click(cx.listener(move |this, _, window, cx| this.set_language(choice, window, cx))),
             );
         }
-        let pages = [tr(M::General), tr(M::Language), tr(M::Viewer)];
+        let pages = [tr(M::General), tr(M::AppPassPh), tr(M::Language), tr(M::Viewer)];
         let mut sidebar = div().flex().flex_col().gap_1().w(px(160.)).flex_none();
         for (i, name) in pages.into_iter().enumerate() {
             sidebar = sidebar.child(side_row(format!("spage-{i}"), name, String::new(), self.page == i).on_click(
@@ -2321,8 +2434,9 @@ impl Render for SettingsView {
                     ),
             ))
             .child(setting_section(tr(M::Theme), themes))
-            .child(setting_section(
-                tr(M::AppPassPh),
+        } else if self.page == 1 {
+            page.child(setting_section(
+                tr(M::ChangeAppPass),
                 div()
                     .flex()
                     .flex_col()
@@ -2338,7 +2452,16 @@ impl Render for SettingsView {
                         .child(div().flex_1().min_w(px(0.)).text_sm().child(self.pass_status.clone())),
                     ),
             ))
-        } else if self.page == 1 {
+            .child(setting_section(
+                tr(M::PassHint),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .px_2()
+                    .child(div().w(px(320.)).child(self.hint_input.clone())),
+            ))
+        } else if self.page == 2 {
             page.child(list)
         } else {
             page.children(self.viewer_page(cx))
@@ -2899,7 +3022,7 @@ fn all_items(home: &Path, custom: &[Item]) -> Vec<Item> {
 
 /// 사용자 지정 항목 라벨 아래 줄: 이름을 붙였으면 경로
 fn custom_sub(rel: &str, label: &str) -> Option<String> {
-    let path = format!("~/{rel}");
+    let path = display_path(rel);
     (label != path).then_some(path)
 }
 
@@ -2931,7 +3054,7 @@ fn save_custom(custom: &[Item]) {
     let text: String = custom
         .iter()
         .map(|i| {
-            let name = if i.label == format!("~/{}", i.rel_path) { "" } else { i.label };
+            let name = if i.label == display_path(i.rel_path) { "" } else { i.label };
             format!("{}\t{}\n", i.rel_path, clean(name))
         })
         .collect();
@@ -2987,6 +3110,22 @@ fn update_viewer_prefs(cx: &mut App, f: impl FnOnce(&mut highlight::Prefs)) {
     f(&mut highlight::PREFS.write().unwrap());
     save_viewer_prefs();
     cx.refresh_windows();
+}
+
+/// 잠금 화면 암호 힌트 (설정 창 '앱 암호'에서 정함, 평문)
+const HINT_FILE: &str = "pass_hint";
+
+fn read_setting(name: &str) -> Option<String> {
+    settings_file(name).and_then(|f| std::fs::read_to_string(f).ok()).filter(|s| !s.trim().is_empty())
+}
+
+/// 값이 비었거나 None 이면 파일을 지운다.
+fn write_setting(name: &str, val: Option<&str>) {
+    let Some(f) = settings_file(name) else { return };
+    let _ = match val.filter(|v| !v.is_empty()) {
+        Some(v) => std::fs::create_dir_all(f.parent().unwrap()).and_then(|_| std::fs::write(&f, v)),
+        None => std::fs::remove_file(&f),
+    };
 }
 
 fn load_theme_choice() -> theme::Choice {
