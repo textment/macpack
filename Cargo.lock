@@ -3587,7 +3587,7 @@ checksum = "c41e0c4fef86961ac6d6f8a82609f55f31b05e4fce149ac5710e439df7619ba4"
 
 [[package]]
 name = "macpack"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "core-text",
  "dirs 5.0.1",
@@ -3598,7 +3598,7 @@ dependencies = [
 
 [[package]]
 name = "macpack-core"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "age",
  "anyhow",
