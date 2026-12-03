@@ -87,6 +87,8 @@ pub fn default_catalog() -> Vec<Item> {
         // 개발자 인증서·개인 키, 공증 프로필 등. 이전 Mac 로그인 암호로 잠금 해제.
         item!(KEYCHAIN_ID, tr(M::ItemKeychain), Secrets,
               "Library/Keychains/MacPack-login.keychain-db", true),
+        // 키체인의 인증서+개인 키만 .p12 로. 키체인 통째보다 이식성 좋고 이전 로그인 암호가 필요 없다.
+        item!(SIGNING_ID, tr(M::ItemSigningP12), Secrets, "Library/Keychains/MacPack-identities.p12", true),
         item!("ssh", tr(M::ItemSsh), Secrets, ".ssh", true),
         // App Store Connect API 키(.p8)는 한 번만 내려받을 수 있다. altool/notarytool 이 찾는 위치들.
         item!("asc_keys", "App Store Connect API keys (~/.appstoreconnect/private_keys)", Secrets,
@@ -202,9 +204,21 @@ pub const KEYCHAIN_SRC: &str = "Library/Keychains/login.keychain-db";
 /// Brewfile 항목 id. 파일이 미리 있지 않고 백업 시 `brew bundle dump` 로 만든다.
 pub const BREWFILE_ID: &str = "brewfile";
 
+/// 인증서·개인 키 .p12 항목 id. 백업 시 `security export` 로 만든다.
+pub const SIGNING_ID: &str = "signing_p12";
+
 /// 원본 파일 없이 백업 때 만들어 담는 항목
 pub fn is_generated(id: &str) -> bool {
-    id == BREWFILE_ID
+    id == BREWFILE_ID || id == SIGNING_ID
+}
+
+/// 로그인 키체인에 코드 서명 인증서(+개인 키)가 있는가. macOS 밖에선 false.
+pub fn has_signing_identity() -> bool {
+    std::process::Command::new("/usr/bin/security")
+        .args(["find-identity", "-v", "-p", "codesigning", "login.keychain"])
+        .output()
+        // 인증서 줄은 이름을 따옴표로 감싼다 ("0 valid identities found" 엔 없음)
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains('"'))
 }
 
 /// Homebrew 실행 파일 경로. GUI 앱은 셸 PATH 를 물려받지 않으므로 표준 위치를 직접 확인.
@@ -247,11 +261,12 @@ pub fn label_of(id: &str) -> Option<&'static str> {
     default_catalog().into_iter().find(|i| i.id == id).map(|i| i.label)
 }
 
-/// 실제로 존재하는 항목만 반환. Brewfile 은 brew 가 설치돼 있으면 표시.
+/// 실제로 존재하는 항목만 반환. Brewfile 은 brew 가, .p12 는 서명 인증서가 있으면 표시.
 pub fn detect(home: &Path) -> Vec<Item> {
     let has_brew = brew_bin().is_some();
+    let has_signing = has_signing_identity();
     default_catalog()
         .into_iter()
-        .filter(|i| i.exists(home) || (i.id == BREWFILE_ID && has_brew))
+        .filter(|i| i.exists(home) || (i.id == BREWFILE_ID && has_brew) || (i.id == SIGNING_ID && has_signing))
         .collect()
 }

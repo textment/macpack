@@ -1,6 +1,6 @@
 //! 백업: 선택 항목 → tar → zstd → (선택) age 암호화.
 
-use crate::catalog::{brew_bin, is_generated, Item, BREWFILE_ID, KEYCHAIN_ID};
+use crate::catalog::{brew_bin, is_generated, Item, BREWFILE_ID, KEYCHAIN_ID, SIGNING_ID};
 use crate::manifest::{Manifest, ManifestItem, MANIFEST_NAME};
 use anyhow::{Context, Result};
 use age::secrecy::SecretString;
@@ -114,7 +114,25 @@ fn make_generated(items: &[Item], skipped: &mut Vec<Skipped>) -> PathBuf {
 pub fn generate(id: &str, file: &Path) -> std::result::Result<(), String> {
     match id {
         BREWFILE_ID => brew_dump(file),
+        SIGNING_ID => export_identities(file),
         _ => Err(format!("not generated: {id}")),
+    }
+}
+
+/// 로그인 키체인의 인증서+개인 키 전부를 .p12 로 `file` 에 쓴다.
+/// -P 를 주지 않아 .p12 암호는 macOS 보안 대화상자에서 사용자가 정한다 (암호가 인자·메모리에 안 남음).
+/// 개인 키마다 키체인이 내보내기 허용을 물을 수 있다.
+pub fn export_identities(file: &Path) -> std::result::Result<(), String> {
+    let _ = fs::remove_file(file); // security export 는 기존 파일이 있으면 실패
+    let o = std::process::Command::new("/usr/bin/security")
+        .args(["export", "-k", "login.keychain", "-t", "identities", "-f", "pkcs12", "-o"])
+        .arg(file)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if o.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&o.stderr).trim().to_string())
     }
 }
 

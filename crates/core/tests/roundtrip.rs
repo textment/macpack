@@ -367,3 +367,12 @@ fn btt_export_needs_bttpreset_file() {
     fs::write(dir.join("Default.bttpreset"), "{}").unwrap();
     assert!(it.exists(home.path()));
 }
+
+#[test]
+fn signing_p12_is_generated_sensitive_and_beside_keychain() {
+    use macpack_core::catalog::{default_catalog, is_generated, SIGNING_ID};
+    let it = default_catalog().into_iter().find(|i| i.id == SIGNING_ID).unwrap();
+    assert!(is_generated(it.id) && it.sensitive);
+    // 사용 중인 키체인 파일과 겹치지 않는 이름
+    assert_eq!(it.rel_path, "Library/Keychains/MacPack-identities.p12");
+}
