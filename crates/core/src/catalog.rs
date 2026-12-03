@@ -167,6 +167,9 @@ pub fn default_catalog() -> Vec<Item> {
         item!("export_alttab", tr(M::ItemExportAltTab), Manual, "Documents/MacPack/Exports/AltTab", false),
         // 내보낸 zip 에 암호가 평문으로 들어갈 수 있다.
         item!("export_safari", tr(M::ItemExportSafari), Manual, "Documents/MacPack/Exports/Safari", true),
+        // Windows App(Microsoft 원격 데스크톱) 연결. .rdp 엔 호스트·사용자 이름만, 암호는 키체인.
+        // 앱 데이터(샌드박스 컨테이너의 SQLite)를 직접 복사하지 않고 앱의 내보내기를 쓴다.
+        item!("export_windows_app", tr(M::ItemExportWindowsApp), Manual, "Documents/MacPack/Exports/Windows App", false),
     ]
 }
 
@@ -181,6 +184,7 @@ pub fn export_guide(id: &str) -> Option<&'static str> {
         "export_iterm2" => M::GuideIterm2,
         "export_alttab" => M::GuideAltTab,
         "export_safari" => M::GuideSafari,
+        "export_windows_app" => M::GuideWindowsApp,
         _ => return None,
     }))
 }
@@ -195,6 +199,7 @@ pub fn export_app_installed(id: &str, home: &Path) -> bool {
         "export_raycast" => "Library/Application Support/com.raycast.macos",
         "export_iterm2" => "Library/Preferences/com.googlecode.iterm2.plist",
         "export_alttab" => "Library/Preferences/com.lwouis.alt-tab-macos.plist",
+        "export_windows_app" => "Library/Containers/com.microsoft.rdc.macos",
         _ => return true,
     };
     home.join(hint).exists()
