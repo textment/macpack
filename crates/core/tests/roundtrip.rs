@@ -224,7 +224,10 @@ fn brewfile_dumped_into_archive_without_touching_home() {
     let dst = tempfile::tempdir().unwrap();
     let items = pick(src.path(), &["brewfile"]);
     assert_eq!(items.len(), 1);
-    let r = backup(src.path(), &items, &BackupOptions { output_dir: out.path().into(), passphrase: None, exclude: Default::default() }).unwrap();
+    use macpack_core::backup::{backup_with_progress, Step};
+    let steps = std::sync::Mutex::new(Vec::new());
+    let r = backup_with_progress(src.path(), &items, &BackupOptions { output_dir: out.path().into(), passphrase: None, exclude: Default::default() }, &|s| steps.lock().unwrap().push(s)).unwrap();
+    assert_eq!(*steps.lock().unwrap(), [Step::Generating("brewfile"), Step::Archiving]);
     assert!(r.skipped.is_empty(), "{}", r.skipped.iter().map(|s| s.reason.clone()).collect::<String>());
     assert!(!src.path().join(".Brewfile").exists());
     restore(&r.path, dst.path(), &opts(None, Conflict::BackupExisting)).unwrap();

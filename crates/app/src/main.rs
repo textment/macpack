@@ -8,8 +8,8 @@ use gpui::{
     Menu, MenuItem, ScrollHandle, SharedString, Stateful, StyledText, FocusHandle, KeyDownEvent, PathPromptOptions, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use macpack_core::{
-    backup::{backup, backup_size, generate, BackupOptions},
-    catalog::{archive_rel, category_of, custom_item, display_path, source_path, default_catalog, detect, export_app_installed, export_guide, label_of, Category, Item, is_generated, CUSTOM_PREFIX},
+    backup::{backup_size, backup_with_progress, generate, BackupOptions, Step},
+    catalog::{archive_rel, category_of, custom_item, display_path, source_path, default_catalog, detect, export_app_installed, export_guide, label_of, Category, Item, is_generated, BREWFILE_ID, CUSTOM_PREFIX},
     paths::ensure_safe_relative,
     selection,
     i18n::{set_lang, tr, trf, Lang, M},
@@ -347,8 +347,18 @@ impl MacPack {
         self.backup_status = tr(M::BackingUp).into();
         cx.notify();
 
+        // 백업 스레드가 단계를 적어 두면 아래 루프가 상태줄에 옮긴다 (Brewfile·.p12 는 오래 걸리거나 macOS 대화상자를 기다린다)
+        let step = std::sync::Arc::new(std::sync::Mutex::new(None::<M>));
+        let step2 = step.clone();
         let task = cx.background_spawn(async move {
-            backup(&home, &items, &BackupOptions { output_dir: out_dir, passphrase, exclude })
+            let progress = |s: Step| {
+                *step2.lock().unwrap() = Some(match s {
+                    Step::Generating(BREWFILE_ID) => M::StepBrewfile,
+                    Step::Generating(_) => M::StepSigning,
+                    Step::Archiving => M::StepArchiving,
+                });
+            };
+            backup_with_progress(&home, &items, &BackupOptions { output_dir: out_dir, passphrase, exclude }, &progress)
                 .map(|r| {
                     let done = if r.encrypted { M::BackupDoneEnc } else { M::BackupDone };
                     let mut msg = trf(done, &[&r.path.display(), &r.file_count]);
@@ -363,6 +373,23 @@ impl MacPack {
                 })
                 .map_err(|e| trf(M::Failed, &[&format!("{e:#}")]))
         });
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
+            let m = step.lock().unwrap().take();
+            let busy = this
+                .update(cx, |this, cx| {
+                    if let (true, Some(m)) = (this.busy, m) {
+                        this.backup_status = tr(m).into();
+                        cx.notify();
+                    }
+                    this.busy
+                })
+                .unwrap_or(false);
+            if !busy {
+                break;
+            }
+        })
+        .detach();
         cx.spawn(async move |this, cx| {
             let (msg, file) = task.await.unwrap_or_else(|e| (e, None));
             this.update(cx, |this, cx| {

@@ -60,7 +60,21 @@ pub struct Skipped {
     pub reason: String,
 }
 
+/// 백업 진행 단계 (UI 상태줄용). 생성 항목은 외부 명령·macOS 대화상자를 기다려 오래 걸릴 수 있다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// 생성 항목(Brewfile, 서명 인증서 .p12)을 만드는 중
+    Generating(&'static str),
+    /// 파일을 묶고 압축·암호화하는 중
+    Archiving,
+}
+
 pub fn backup(home: &Path, items: &[Item], opts: &BackupOptions) -> Result<BackupResult> {
+    backup_with_progress(home, items, opts, &|_| {})
+}
+
+/// `backup` 과 같고, 단계가 바뀔 때마다 `progress` 를 부른다 (백업 스레드에서).
+pub fn backup_with_progress(home: &Path, items: &[Item], opts: &BackupOptions, progress: &dyn Fn(Step)) -> Result<BackupResult> {
     fs::create_dir_all(&opts.output_dir)?;
     let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
     let ext = if opts.passphrase.is_some() { "tar.zst.age" } else { "tar.zst" };
@@ -77,7 +91,8 @@ pub fn backup(home: &Path, items: &[Item], opts: &BackupOptions) -> Result<Backu
 
     let mut skipped = Vec::new();
     // Brewfile 은 HOME 의 파일을 덮어쓰지 않도록 임시 폴더에 만들어 담는다.
-    let gen_dir = items.iter().any(|i| is_generated(i.id)).then(|| make_generated(items, &mut skipped));
+    let gen_dir = items.iter().any(|i| is_generated(i.id)).then(|| make_generated(items, &mut skipped, progress));
+    progress(Step::Archiving);
     let roots = Roots { home, gen_dir: gen_dir.as_deref() };
     let res: Result<usize> = match &opts.passphrase {
         Some(pw) => (|| -> Result<usize> {
@@ -107,12 +122,13 @@ struct Roots<'a> {
 }
 
 /// 생성 항목들을 임시 폴더 아래 rel_path 에 만든다. 실패한 항목은 skipped 에 기록 (파일이 없으니 백업에서 빠짐).
-fn make_generated(items: &[Item], skipped: &mut Vec<Skipped>) -> PathBuf {
+fn make_generated(items: &[Item], skipped: &mut Vec<Skipped>, progress: &dyn Fn(Step)) -> PathBuf {
     // 호출마다 다른 폴더 (같은 프로세스에서 백업이 겹쳐도 서로 지우지 않게)
     static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("macpack-gen-{}-{seq}", std::process::id()));
     for i in items.iter().filter(|i| is_generated(i.id)) {
+        progress(Step::Generating(i.id));
         let file = dir.join(i.rel_path);
         let r = fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string()).and_then(|_| generate(i.id, &file));
         if let Err(reason) = r {
