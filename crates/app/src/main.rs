@@ -5,7 +5,7 @@ mod theme;
 
 use gpui::{
     actions, div, prelude::*, rgba, ClipboardItem, ExternalPaths, FontWeight, px, rgb, size, App, Application, Bounds, Context, Div, Entity, KeyBinding,
-    Menu, MenuItem, SharedString, Stateful, StyledText, FocusHandle, KeyDownEvent, PathPromptOptions, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    Menu, MenuItem, ScrollHandle, SharedString, Stateful, StyledText, FocusHandle, KeyDownEvent, PathPromptOptions, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use macpack_core::{
     backup::{backup, backup_size, generate, BackupOptions},
@@ -88,6 +88,9 @@ struct MacPack {
     help_group: Option<usize>,
     /// 앱 내 파일 보기 (열려 있으면 본문 대신 표시)
     viewer: Option<highlight::Viewer>,
+    /// 보기를 닫고 목록으로 돌아올 때 스크롤 위치 유지 (보기 중엔 목록이 그려지지 않아 요소 상태가 사라진다)
+    backup_scroll: ScrollHandle,
+    restore_scroll: ScrollHandle,
     /// 창 키 입력(Esc) 수신용
     focus: FocusHandle,
 }
@@ -140,6 +143,8 @@ impl MacPack {
             help_status: "".into(),
             help_group: None,
             viewer: None,
+            backup_scroll: ScrollHandle::new(),
+            restore_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
         }
     }
@@ -1168,7 +1173,7 @@ impl MacPack {
 
     fn render_backup(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let grp = self.backup_group;
-        let mut list = div().id("backup-list").flex().flex_col().gap_1().size_full().overflow_y_scroll();
+        let mut list = div().id("backup-list").flex().flex_col().gap_1().size_full().overflow_y_scroll().track_scroll(&self.backup_scroll);
         let mut last_cat = None;
         // 전체: 맨 위, 그룹: 그룹 제목 바로 아래
         let mut bar = Some(self.select_bar(false, cx));
@@ -1518,7 +1523,7 @@ impl MacPack {
             ),
         );
         if let Some(st) = &self.restore {
-            let mut list = div().id("restore-list").flex().flex_col().gap_1().size_full().overflow_y_scroll();
+            let mut list = div().id("restore-list").flex().flex_col().gap_1().size_full().overflow_y_scroll().track_scroll(&self.restore_scroll);
             let mut last_cat = None;
             let mut bar = Some(self.select_bar(true, cx));
             if st.group.is_none() {
