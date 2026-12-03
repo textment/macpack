@@ -137,6 +137,10 @@ pub fn default_catalog() -> Vec<Item> {
         item!("claude_skills", tr(M::ItemClaudeSkills), Cloud, ".claude/skills", false),
         item!("claude_agents", tr(M::ItemClaudeAgents), Cloud, ".claude/agents", false),
         item!("claude_commands", tr(M::ItemClaudeCommands), Cloud, ".claude/commands", false),
+        // Claude 데스크탑은 MCP 서버 설정 파일만. 같은 폴더 나머지는 캐시·세션 데이터.
+        // MCP 서버 env 에 API 키를 넣는 경우가 있어 민감 항목으로 표시.
+        item!("claude_desktop", "Claude Desktop claude_desktop_config.json", Cloud,
+              "Library/Application Support/Claude/claude_desktop_config.json", true),
         // Xcode 16+ 는 UserData 아래, 이전 버전은 MobileDevice 아래에 둔다.
         item!("prov_profiles", tr(M::ItemProvProfiles), Cloud,
               "Library/Developer/Xcode/UserData/Provisioning Profiles", false),
