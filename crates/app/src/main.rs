@@ -14,6 +14,7 @@ use macpack_core::{
     i18n::{set_lang, tr, trf, Lang, M},
     manifest::ManifestItem,
     restore::{extract_file, is_encrypted, is_pref_plist, read_manifest, restore, Conflict, RestoreOptions},
+    vault::{self, Entry, VAULT_REL},
     SecretString,
 };
 use std::collections::{HashMap, HashSet};
@@ -25,16 +26,17 @@ use input::TextInput;
 enum Tab {
     Backup,
     Restore,
+    Serials,
     Help,
 }
 
 impl Tab {
-    const ALL: [Tab; 3] = [Tab::Backup, Tab::Restore, Tab::Help];
+    const ALL: [Tab; 4] = [Tab::Backup, Tab::Restore, Tab::Serials, Tab::Help];
 
     /// 옆 탭 (끝에서 반대쪽 끝으로 돈다)
     fn step(self, d: isize) -> Tab {
         let i = Self::ALL.iter().position(|&t| t == self).unwrap() as isize;
-        Self::ALL[(i + d).rem_euclid(3) as usize]
+        Self::ALL[(i + d).rem_euclid(Self::ALL.len() as isize) as usize]
     }
 }
 
@@ -75,11 +77,18 @@ struct MacPack {
     open: HashSet<&'static str>,
     /// 사이드바에서 고른 그룹 (None = 전체)
     backup_group: Option<Category>,
-    encrypt: bool,
     /// 백업 탭: 이 Mac 에 없는 카탈로그 항목도 회색으로 보이기
     show_missing: bool,
     restore: Option<RestoreState>,
     busy: bool,
+    /// (앱 암호, 시리얼 키 목록). None = 잠금 화면 (앱을 열 때 앱 암호를 입력해야 풀린다).
+    /// 앱 암호로 백업을 암호화하고 시리얼 키 보관함을 연다.
+    /// ponytail: 앱이 켜져 있는 동안 암호·목록이 메모리에 있다 (남은 작업 5 와 같은 한계)
+    vault: Option<(SecretString, Vec<Entry>)>,
+    /// 시리얼 탭에서 '보기'로 펼친 행 (목록이 바뀌거나 다른 탭으로 가면 다시 가린다)
+    revealed: HashSet<usize>,
+    serials_status: SharedString,
+    lock_status: SharedString,
     /// 탭별 상태 메시지 (상태표시줄은 현재 탭 것만 표시)
     backup_status: SharedString,
     restore_status: SharedString,
@@ -134,10 +143,13 @@ impl MacPack {
             tab: Tab::Backup,
             items,
             selected,
-            encrypt: true,
             show_missing: false,
             restore: None,
             busy: false,
+            vault: None,
+            serials_status: "".into(),
+            revealed: HashSet::new(),
+            lock_status: "".into(),
             backup_status: tr(M::StatusPickItems).into(),
             restore_status: tr(M::StatusOpenArchive).into(),
             help_status: "".into(),
@@ -306,33 +318,14 @@ impl MacPack {
             cx.notify();
             return;
         }
-        let (home, out_dir, encrypt) = (self.home.clone(), load_out_dir(), self.encrypt);
+        let Some((pw, _)) = &self.vault else { return };
+        let (home, out_dir, passphrase) = (self.home.clone(), load_out_dir(), Some(pw.clone()));
         let exclude = self.excluded.clone();
         self.busy = true;
         self.backup_status = tr(M::BackingUp).into();
         cx.notify();
 
         let task = cx.background_spawn(async move {
-            let cancelled = || tr(M::Cancelled).to_string();
-            let passphrase = if encrypt {
-                // 빈 암호면 다시 묻는다
-                let mut prompt = tr(M::AskNewPass);
-                let p = loop {
-                    let p = mac::ask_passphrase(prompt).ok_or_else(cancelled)?;
-                    if !p.is_empty() {
-                        break p;
-                    }
-                    prompt = tr(M::PassEmpty);
-                };
-                // 확인 암호가 다르면 확인 입력만 다시 묻는다 (취소로 빠져나갈 수 있음)
-                let mut prompt = tr(M::PassConfirm);
-                while mac::ask_passphrase(prompt).ok_or_else(cancelled)? != p {
-                    prompt = tr(M::PassMismatch);
-                }
-                Some(SecretString::from(p))
-            } else {
-                None
-            };
             backup(&home, &items, &BackupOptions { output_dir: out_dir, passphrase, exclude })
                 .map(|r| {
                     let done = if r.encrypted { M::BackupDoneEnc } else { M::BackupDone };
@@ -361,6 +354,8 @@ impl MacPack {
     }
 
     fn pick_archive(&mut self, cx: &mut Context<Self>) {
+        let Some((app_pw, _)) = &self.vault else { return };
+        let app_pw = app_pw.clone();
         if self.busy {
             return;
         }
@@ -376,14 +371,17 @@ impl MacPack {
         let task = cx.background_spawn(async move {
             let path = picked.await.ok().and_then(Result::ok).flatten().and_then(|v| v.into_iter().next());
             let path = path.ok_or(tr(M::Cancelled).to_string())?;
-            let passphrase = if is_encrypted(&path) {
-                Some(SecretString::from(
-                    mac::ask_passphrase(tr(M::AskPass)).ok_or(tr(M::Cancelled).to_string())?,
-                ))
-            } else {
-                None
-            };
-            let m = read_manifest(&path, passphrase.as_ref()).map_err(|e| trf(M::OpenFailed, &[&format!("{e:#}")]))?;
+            // 앱 암호로 먼저 열어 보고, 다른 암호로 잠긴 백업(이전 Mac·암호 변경 전)이면 그때 묻는다
+            let mut passphrase = is_encrypted(&path).then(|| app_pw.clone());
+            let m = match read_manifest(&path, passphrase.as_ref()) {
+                Err(e) if passphrase.is_some() && is_wrong_pass(&e) => {
+                    let p = mac::ask_passphrase(tr(M::AskOldPass)).ok_or(tr(M::Cancelled).to_string())?;
+                    passphrase = Some(SecretString::from(p));
+                    read_manifest(&path, passphrase.as_ref())
+                }
+                r => r,
+            }
+            .map_err(|e| trf(M::OpenFailed, &[&format!("{e:#}")]))?;
             // 지금 카탈로그에서 뺀 항목(예: 사용자 사전)은 예전 아카이브에 있어도 보이지 않고 복원하지 않는다
             let mut items: Vec<_> =
                 m.items.into_iter().filter(|i| i.id.starts_with(CUSTOM_PREFIX) || label_of(&i.id).is_some()).collect();
@@ -433,6 +431,8 @@ impl MacPack {
             st.excluded.clone(),
             self.home.clone(),
         );
+        let Some((app_pw, current)) = self.vault.clone() else { return };
+        let serials = only.iter().any(|id| id == "serials");
         let prefs = st.items.iter().filter(|i| only.contains(&i.id)).flat_map(|i| &i.files).map(Path::new)
             .any(|f| is_pref_plist(f) && !exclude.iter().any(|x| f.starts_with(x)));
         self.busy = true;
@@ -446,24 +446,47 @@ impl MacPack {
             if !mac::confirm(&msg, tr(M::Restore)) {
                 return Err(tr(M::Cancelled).to_string());
             }
-            restore(&archive, &home, &RestoreOptions {
-                passphrase: pw,
+            let r = restore(&archive, &home, &RestoreOptions {
+                passphrase: pw.clone(),
                 // 기존 파일은 지우지 않고 .macpack-bak-<시각> 으로 옮겨둔다.
                 conflict: Conflict::BackupExisting,
                 only_ids: Some(only),
                 exclude,
             })
-            .map(|r| {
-                let done = trf(M::RestoreDone, &[&r.restored, &r.moved_aside]);
-                if r.prefs_restored { format!("{done}\n{}", tr(M::RestoreLogout)) } else { done }
-            })
-            .map_err(|e| trf(M::RestoreFailed, &[&format!("{e:#}")]))
+            .map_err(|e| trf(M::RestoreFailed, &[&format!("{e:#}")]))?;
+            let mut msg = trf(M::RestoreDone, &[&r.restored, &r.moved_aside]);
+            if r.prefs_restored {
+                msg = format!("{msg}\n{}", tr(M::RestoreLogout));
+            }
+            // 복원된 보관함은 이전 Mac 의 앱 암호로 잠겨 있을 수 있어 지금 앱 암호로 다시 잠그고 지금 목록과 합친다
+            let mut list = None;
+            if serials {
+                match vault::adopt_restored(&home.join(VAULT_REL), &app_pw, pw.as_ref(), &current) {
+                    Ok((l, aside)) => {
+                        list = Some(l);
+                        if let Some(a) = aside {
+                            msg = format!("{msg}\n{}", trf(M::SerialAside, &[&a.display()]));
+                        }
+                    }
+                    Err(e) => msg = format!("{msg}\n{e:#}"),
+                }
+            }
+            Ok::<_, String>((msg, list))
         });
         cx.spawn(async move |this, cx| {
-            let msg = task.await.unwrap_or_else(|e| e);
+            let res = task.await;
             this.update(cx, |this, cx| {
                 this.busy = false;
-                this.restore_status = msg.into();
+                match res {
+                    Ok((msg, list)) => {
+                        if let (Some(l), Some(v)) = (list, &mut this.vault) {
+                            v.1 = l;
+                            this.revealed.clear();
+                        }
+                        this.restore_status = msg.into();
+                    }
+                    Err(e) => this.restore_status = e.into(),
+                }
                 cx.notify();
             })
             .ok();
@@ -980,14 +1003,27 @@ impl Render for MacPack {
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.tab = tab;
+                    this.revealed.clear();
                     cx.notify();
                 }))
         };
 
+        if self.vault.is_none() {
+            let lock = self.render_lock(w, cx);
+            return tab_navigation(div(), cx)
+                .size_full()
+                .track_focus(&self.focus)
+                .bg(theme::bg())
+                .text_color(theme::text())
+                .p_4()
+                .child(lock)
+                .into_any_element();
+        }
         let body = match self.tab {
             _ if self.viewer.is_some() => self.render_viewer(cx).into_any_element(),
             Tab::Backup => self.render_backup(cx).into_any_element(),
             Tab::Restore => self.render_restore(cx).into_any_element(),
+            Tab::Serials => self.render_serials(cx).into_any_element(),
             Tab::Help => self.render_help(cx).into_any_element(),
         };
 
@@ -1010,6 +1046,7 @@ impl Render for MacPack {
                     };
                     if d != 0 {
                         this.tab = this.tab.step(d);
+                        this.revealed.clear();
                         cx.notify();
                         return;
                     }
@@ -1030,13 +1067,14 @@ impl Render for MacPack {
                     .flex()
                     .child(div()
                     .flex()
-                    .w(px(360.))
+                    .w(px(480.))
                     .p(px(3.))
                     .gap(px(2.))
                     .rounded_lg()
                     .bg(theme::panel())
                     .child(tab_btn("tab-backup", tr(M::Backup), Tab::Backup, self.tab, cx))
                     .child(tab_btn("tab-restore", tr(M::Restore), Tab::Restore, self.tab, cx))
+                    .child(tab_btn("tab-serials", tr(M::Serials), Tab::Serials, self.tab, cx))
                     .child(tab_btn("tab-help", tr(M::Help), Tab::Help, self.tab, cx))),
             )
             .child(div().flex_1().overflow_hidden().child(body))
@@ -1049,6 +1087,7 @@ impl Render for MacPack {
                     .child(match self.tab {
                         Tab::Backup => self.backup_status.clone(),
                         Tab::Restore => self.restore_status.clone(),
+                        Tab::Serials => self.serials_status.clone(),
                         Tab::Help => self.help_status.clone(),
                     }),
             )
@@ -1066,6 +1105,7 @@ impl Render for MacPack {
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| SettingsView::open(cx)),
                 )
             })
+            .into_any_element()
     }
 }
 
@@ -1416,21 +1456,6 @@ impl MacPack {
             .child(split(sidebar, list))
             .child(
                 div()
-                    .id("encrypt")
-                    .tabbable()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(checkbox(self.encrypt))
-                    .child(tr(M::EncryptToggle))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.encrypt = !this.encrypt;
-                        cx.notify();
-                    })),
-            )
-
-            .child(
-                div()
                     .flex()
                     .items_center()
                     .gap_2()
@@ -1439,6 +1464,263 @@ impl MacPack {
                         button("do-backup", tr(M::Backup), true)
                             .on_click(cx.listener(|this, _, _, cx| this.start_backup(cx))),
                     ),
+            )
+    }
+
+    fn serial_input(&mut self, id: &'static str, ph: &'static str, cx: &mut Context<Self>) -> Entity<TextInput> {
+        self.inputs.entry(id).or_insert_with(|| cx.new(|cx| TextInput::new("", ph, cx))).clone()
+    }
+
+    /// 잠금 화면 암호 입력란 (가림). 새로 만들면 첫 칸에 포커스, Enter 로 잠금 해제.
+    fn pass_input(&mut self, id: &'static str, ph: &'static str, w: &mut Window, cx: &mut Context<Self>) -> Entity<TextInput> {
+        if let Some(e) = self.inputs.get(id) {
+            return e.clone();
+        }
+        let e = cx.new(|cx| TextInput::new("", ph, cx).masked());
+        cx.subscribe(&e, |this, _, _: &input::Submit, cx| this.unlock(cx)).detach();
+        if id == "lock-pass" {
+            w.focus(&gpui::Focusable::focus_handle(&e, cx));
+        }
+        self.inputs.insert(id, e.clone());
+        e
+    }
+
+    fn clear_lock_inputs(&mut self) {
+        self.inputs.remove("lock-pass");
+        self.inputs.remove("lock-confirm");
+    }
+
+    /// 앱 암호로 보관함을 열어 확인한다. 처음이면 두 칸이 같을 때 그 암호로 빈 보관함을 만든다.
+    fn unlock(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let text = |id| self.inputs.get(id).map(|e| e.read(cx).text().to_string()).unwrap_or_default();
+        let (p, c) = (text("lock-pass"), text("lock-confirm"));
+        let path = self.home.join(VAULT_REL);
+        let first = !path.exists();
+        if p.is_empty() || (first && p != c) {
+            self.lock_status = tr(if p.is_empty() { M::AppPassPrompt } else { M::PassMismatch }).into();
+            self.inputs.remove("lock-confirm");
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        self.lock_status = tr(M::AppPassChecking).into();
+        cx.notify();
+        let pw = SecretString::from(p);
+        let task = cx.background_spawn(async move {
+            if first {
+                vault::save(&path, &[], &pw).map(|_| (pw, Vec::new())).map_err(|e| format!("{e:#}"))
+            } else {
+                vault::load(&path, &pw)
+                    .map(|l| (pw, l))
+                    .map_err(|e| if is_wrong_pass(&e) { tr(M::WrongPass).to_string() } else { format!("{e:#}") })
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let r = task.await;
+            this.update(cx, |this, cx| {
+                this.busy = false;
+                match r {
+                    Ok(v) => {
+                        this.vault = Some(v);
+                        this.clear_lock_inputs();
+                        this.lock_status = "".into();
+                    }
+                    Err(e) => {
+                        this.lock_status = e.into();
+                        this.inputs.remove("lock-pass"); // 비우고 다시 입력
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 앱 암호를 잊었을 때: 열 수 없는 보관함을 옆으로 옮겨 두고 새 암호를 정하게 한다.
+    fn reset_app_pass(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let path = self.home.join(VAULT_REL);
+        let task = cx.background_spawn(async move {
+            mac::confirm(tr(M::ResetAppPassConfirm), tr(M::Reset)).then(|| vault::set_aside(&path).map_err(|e| format!("{e:#}")))
+        });
+        cx.spawn(async move |this, cx| {
+            let Some(r) = task.await else { return };
+            this.update(cx, |this, cx| {
+                this.lock_status = match r {
+                    Ok(p) => trf(M::AppPassResetDone, &[&p.display()]),
+                    Err(e) => e,
+                }
+                .into();
+                this.clear_lock_inputs();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 앱을 열면 먼저 보이는 화면: 앱 암호 입력 (처음이면 정하기)
+    fn render_lock(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
+        let exists = self.home.join(VAULT_REL).exists();
+        let pass = self.pass_input("lock-pass", tr(M::AppPassPh), w, cx);
+        let confirm = (!exists).then(|| self.pass_input("lock-confirm", tr(M::AppPassConfirmPh), w, cx));
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_4()
+            .child(div().text_2xl().font_weight(FontWeight::BOLD).child("MacPack"))
+            .child(
+                div()
+                    .max_w(px(440.))
+                    .text_center()
+                    .text_color(theme::muted())
+                    .child(tr(if exists { M::AppPassPrompt } else { M::AppPassIntro }))
+                    .when(!exists, |d| {
+                        d.child(div().font_weight(FontWeight::BOLD).text_color(theme::critical()).child(tr(M::AppPassWarn)))
+                    }),
+            )
+            .child(div().w(px(320.)).flex().flex_col().gap_2().child(pass).children(confirm))
+            .child(
+                button("unlock", tr(if exists { M::Unlock } else { M::SetAppPass }), true)
+                    .on_click(cx.listener(|this, _, _, cx| this.unlock(cx))),
+            )
+            .when(exists, |d| {
+                d.child(
+                    mini_btn("forgot-pass", tr(M::ForgotAppPass))
+                        .on_click(cx.listener(|this, _, _, cx| this.reset_app_pass(cx))),
+                )
+            })
+            .child(div().max_w(px(440.)).text_center().text_sm().child(self.lock_status.clone()))
+    }
+
+    /// 목록을 암호화해 저장하고, 성공하면 화면 목록을 바꾼다. `clear` 면 추가 입력란을 비운다.
+    fn save_vault(&mut self, list: Vec<Entry>, clear: bool, cx: &mut Context<Self>) {
+        let Some((pw, _)) = &self.vault else { return };
+        let (pw, path) = (pw.clone(), self.home.join(VAULT_REL));
+        self.busy = true;
+        let task = cx.background_spawn(async move { vault::save(&path, &list, &pw).map(|_| list).map_err(|e| format!("{e:#}")) });
+        cx.spawn(async move |this, cx| {
+            let r = task.await;
+            this.update(cx, |this, cx| {
+                this.busy = false;
+                match r {
+                    Ok(list) => {
+                        if let Some(v) = &mut this.vault {
+                            v.1 = list;
+                        }
+                        this.revealed.clear();
+                        if clear {
+                            this.inputs.remove("serial-app");
+                            this.inputs.remove("serial-key");
+                        }
+                        this.serials_status = tr(M::SerialSaved).into();
+                    }
+                    Err(e) => this.serials_status = e.into(),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn add_serial(&mut self, cx: &mut Context<Self>) {
+        let (Some(a), Some(k), Some((_, list))) = (self.inputs.get("serial-app"), self.inputs.get("serial-key"), &self.vault) else {
+            return;
+        };
+        let (app, key) = (a.read(cx).text().trim().to_string(), k.read(cx).text().trim().to_string());
+        if self.busy || app.is_empty() || key.is_empty() {
+            if !self.busy {
+                self.serials_status = tr(M::SerialNeedBoth).into();
+                cx.notify();
+            }
+            return;
+        }
+        let mut list = list.clone();
+        list.push(Entry { app, key });
+        list.sort_by_key(|e| e.app.to_lowercase());
+        self.save_vault(list, true, cx);
+        cx.notify();
+    }
+
+    fn remove_serial(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(app) = self.vault.as_ref().and_then(|v| v.1.get(i)).map(|e| e.app.clone()) else { return };
+        if self.busy {
+            return;
+        }
+        let task = cx.background_spawn(async move { mac::confirm(&trf(M::SerialRemoveConfirm, &[&app]), tr(M::Delete)) });
+        cx.spawn(async move |this, cx| {
+            if task.await {
+                this.update(cx, |this, cx| {
+                    let Some((_, list)) = &this.vault else { return };
+                    let mut list = list.clone();
+                    list.remove(i);
+                    this.save_vault(list, false, cx);
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn render_serials(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let col = div().flex().flex_col().gap_3().size_full();
+        let Some((_, list)) = &self.vault else { return col };
+        let mut rows = div().id("serial-list").flex().flex_col().gap_1().flex_1().overflow_y_scroll();
+        if list.is_empty() {
+            rows = rows.child(div().px_2().text_color(theme::muted()).child(tr(M::SerialEmpty)));
+        }
+        for (i, e) in list.iter().enumerate() {
+            let (app, key) = (e.app.clone(), e.key.clone());
+            let shown = self.revealed.contains(&i);
+            rows = rows.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .child(div().w(px(200.)).flex_none().truncate().child(app.clone()))
+                    // 기본은 가림 (길이도 드러나지 않게 고정 길이). 복사는 가린 채로도 된다.
+                    .child(code_box(if shown { key.clone() } else { "•".repeat(12) }))
+                    .child(mini_btn(format!("sshow-{i}"), tr(if shown { M::Hide } else { M::View })).flex_none().on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            if !this.revealed.remove(&i) {
+                                this.revealed.insert(i);
+                            }
+                            cx.notify();
+                        }),
+                    ))
+                    .child(mini_btn(format!("scopy-{i}"), tr(M::Copy)).flex_none().on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(key.clone()));
+                        this.serials_status = trf(M::SerialCopied, &[&app]).into();
+                        cx.notify();
+                    })))
+                    .child(mini_btn(format!("sdel-{i}"), tr(M::Delete)).flex_none().on_click(cx.listener(move |this, _, _, cx| {
+                        this.remove_serial(i, cx);
+                    }))),
+            );
+        }
+        let app_in = self.serial_input("serial-app", tr(M::SerialAppPh), cx);
+        let key_in = self.serial_input("serial-key", tr(M::SerialKeyPh), cx);
+        col.child(rows)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(200.)).flex_none().child(app_in))
+                    .child(div().flex_1().min_w(px(0.)).child(key_in))
+                    .child(button("serial-add", tr(M::Add), true).on_click(cx.listener(|this, _, _, cx| this.add_serial(cx)))),
             )
     }
 
@@ -1505,6 +1787,7 @@ impl MacPack {
         match self.tab {
             Tab::Backup => self.backup_status = msg,
             Tab::Restore => self.restore_status = msg,
+            Tab::Serials => self.serials_status = msg,
             Tab::Help => self.help_status = msg,
         }
     }
@@ -1788,6 +2071,10 @@ struct SettingsView {
     fonts: Vec<SharedString>,
     /// 펼친 드롭다운 ("font" / "theme")
     menu: Option<&'static str>,
+    /// 앱 암호 변경: 현재 / 새 / 새 확인 (가림 입력란)
+    pass_inputs: [Entity<TextInput>; 3],
+    pass_status: SharedString,
+    pass_busy: bool,
 }
 
 impl SettingsView {
@@ -1802,6 +2089,9 @@ impl SettingsView {
                 focus: cx.focus_handle(),
                 fonts,
                 menu: None,
+                pass_inputs: pass_change_inputs(cx),
+                pass_status: "".into(),
+                pass_busy: false,
             });
             v.read(cx).focus.focus(window);
             v
@@ -1826,6 +2116,67 @@ impl SettingsView {
                 })
                 .ok();
             }
+        })
+        .detach();
+    }
+
+    /// 앱 암호 변경: 현재 암호로 보관함을 열어 확인하고 새 암호로 다시 잠근 뒤, 메인 창의 암호도 바꾼다.
+    /// 이미 만든 백업은 옛 암호 그대로 (복원 때 앱 암호로 안 열리면 그때 묻는다).
+    fn change_app_pass(&mut self, cx: &mut Context<Self>) {
+        if self.pass_busy {
+            return;
+        }
+        let [cur, new, again] = self.pass_inputs.clone().map(|e| e.read(cx).text().to_string());
+        let err = if new.is_empty() {
+            Some(M::NewAppPassEmpty)
+        } else if new != again {
+            Some(M::PassMismatch)
+        } else {
+            None
+        };
+        if let Some(m) = err {
+            self.pass_status = tr(m).into();
+            cx.notify();
+            return;
+        }
+        let Some(home) = dirs::home_dir() else { return };
+        let path = home.join(VAULT_REL);
+        self.pass_busy = true;
+        self.pass_status = tr(M::AppPassChecking).into();
+        cx.notify();
+        let (cur, new) = (SecretString::from(cur), SecretString::from(new));
+        let task = cx.background_spawn(async move {
+            let list = vault::load(&path, &cur)
+                .map_err(|e| if is_wrong_pass(&e) { tr(M::WrongPass).to_string() } else { format!("{e:#}") })?;
+            vault::save(&path, &list, &new).map_err(|e| format!("{e:#}"))?;
+            Ok::<_, String>((new, list))
+        });
+        cx.spawn(async move |this, cx| {
+            let r = task.await;
+            this.update(cx, |this, cx| {
+                this.pass_busy = false;
+                match r {
+                    Ok(v) => {
+                        // 메인 창이 잠겨 있지 않으면 새 암호로 바꾼다 (잠겨 있으면 다음 잠금 해제 때 새 암호로)
+                        for w in cx.windows() {
+                            if let Some(w) = w.downcast::<MacPack>() {
+                                let v = v.clone();
+                                let _ = w.update(cx, |m, _, cx| {
+                                    if m.vault.is_some() {
+                                        m.vault = Some(v);
+                                    }
+                                    cx.notify();
+                                });
+                            }
+                        }
+                        this.pass_inputs = pass_change_inputs(cx);
+                        this.pass_status = tr(M::AppPassChanged).into();
+                    }
+                    Err(e) => this.pass_status = e.into(),
+                }
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
     }
@@ -1940,6 +2291,23 @@ impl Render for SettingsView {
                     ),
             ))
             .child(setting_section(tr(M::Theme), themes))
+            .child(setting_section(
+                tr(M::AppPassPh),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .px_2()
+                    .child(div().w(px(320.)).flex().flex_col().gap_2().children(self.pass_inputs.clone()))
+                    .child(
+                        div().flex().items_center().gap_3().child(
+                            button("change-pass", tr(M::ChangeAppPass), false)
+                                .flex_none()
+                                .on_click(cx.listener(|this, _, _, cx| this.change_app_pass(cx))),
+                        )
+                        .child(div().flex_1().min_w(px(0.)).text_sm().child(self.pass_status.clone())),
+                    ),
+            ))
         } else if self.page == 1 {
             page.child(list)
         } else {
@@ -1988,6 +2356,11 @@ impl Render for SettingsView {
                 ))
             })
     }
+}
+
+/// 설정 창 '앱 암호 변경' 입력란 3개 (현재 / 새 / 새 확인)
+fn pass_change_inputs<V: 'static>(cx: &mut Context<V>) -> [Entity<TextInput>; 3] {
+    [M::CurrentAppPassPh, M::NewAppPassPh, M::NewAppPassConfirmPh].map(|m| cx.new(|cx| TextInput::new("", tr(m), cx).masked()))
 }
 
 /// 설정 창 미리보기용 예시
@@ -2514,6 +2887,11 @@ fn save_custom(custom: &[Item]) {
         })
         .collect();
     let _ = std::fs::create_dir_all(f.parent().unwrap()).and_then(|_| std::fs::write(&f, text));
+}
+
+/// 복호화 실패(암호 틀림)인지. 오류 사슬 어딘가에 DecryptFailed 문구가 있다.
+fn is_wrong_pass(e: &dyn std::fmt::Display) -> bool {
+    format!("{e:#}").contains(tr(M::DecryptFailed))
 }
 
 fn settings_file(name: &str) -> Option<PathBuf> {

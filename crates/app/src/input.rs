@@ -1,5 +1,6 @@
 //! 한 줄 텍스트 입력란. gpui 0.2.2 에 입력 위젯이 없어 gpui 의 examples/input.rs 를 줄여 옮겼다.
-//! EntityInputHandler 를 구현해 한글 등 IME 조합 입력이 된다. 내용이 바뀌면 `Changed` 이벤트.
+//! EntityInputHandler 를 구현해 한글 등 IME 조합 입력이 된다. 내용이 바뀌면 `Changed`, Enter 는 `Submit` 이벤트.
+//! `masked()` 면 암호 입력란: 글자를 '•' 로 그리고 복사·잘라내기를 막는다.
 
 use crate::theme;
 use gpui::{
@@ -10,7 +11,7 @@ use gpui::{
 };
 use std::ops::Range;
 
-actions!(text_input, [Backspace, Delete, Left, Right, SelectLeft, SelectRight, SelectAll, Home, End, Paste, Cut, Copy]);
+actions!(text_input, [Backspace, Delete, Left, Right, SelectLeft, SelectRight, SelectAll, Home, End, Paste, Cut, Copy, Enter]);
 
 const CTX: &str = "TextInput";
 
@@ -30,10 +31,15 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("end", End, Some(CTX)),
         KeyBinding::new("cmd-left", Home, Some(CTX)),
         KeyBinding::new("cmd-right", End, Some(CTX)),
+        KeyBinding::new("enter", Enter, Some(CTX)),
     ]);
 }
 
 pub struct Changed;
+pub struct Submit;
+
+/// 가림 모드에서 글자 하나를 대신 그리는 문자
+const MASK: &str = "•";
 
 pub struct TextInput {
     focus_handle: FocusHandle,
@@ -45,9 +51,11 @@ pub struct TextInput {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    masked: bool,
 }
 
 impl EventEmitter<Changed> for TextInput {}
+impl EventEmitter<Submit> for TextInput {}
 
 impl TextInput {
     pub fn new(content: &str, placeholder: &str, cx: &mut Context<Self>) -> Self {
@@ -61,7 +69,13 @@ impl TextInput {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            masked: false,
         }
+    }
+
+    pub fn masked(mut self) -> Self {
+        self.masked = true;
+        self
     }
 
     pub fn text(&self) -> &str {
@@ -109,13 +123,16 @@ impl TextInput {
             self.replace_text_in_range(None, &text.replace(['\n', '\r', '\t'], " "), window, cx);
         }
     }
+    fn enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(Submit);
+    }
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.masked && !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string()));
         }
     }
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.masked && !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string()));
             self.replace_text_in_range(None, "", window, cx)
         }
@@ -130,7 +147,7 @@ impl TextInput {
             self.move_to(0, cx);
             return self.select_to(self.content.len(), cx);
         }
-        if ev.click_count == 2 {
+        if ev.click_count == 2 && !self.masked {
             let (a, b) = word_at(&self.content, i);
             self.move_to(a, cx);
             return self.select_to(b, cx);
@@ -165,7 +182,14 @@ impl TextInput {
         if pos.y > b.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(pos.x - b.left())
+        self.from_disp(line.closest_index_for_x(pos.x - b.left()))
+    }
+    /// 내용의 바이트 위치 → 그려진 글의 바이트 위치 (가림 모드면 글자마다 MASK 하나)
+    fn to_disp(&self, i: usize) -> usize {
+        if self.masked { masked_pos(&self.content, i) } else { i }
+    }
+    fn from_disp(&self, i: usize) -> usize {
+        if self.masked { content_pos(&self.content, i) } else { i }
     }
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         if self.selection_reversed {
@@ -238,14 +262,34 @@ impl EntityInputHandler for TextInput {
         let line = self.last_layout.as_ref()?;
         let range = self.range_from_utf16(&r);
         Some(Bounds::from_corners(
-            point(b.left() + line.x_for_index(range.start), b.top()),
-            point(b.left() + line.x_for_index(range.end), b.bottom()),
+            point(b.left() + line.x_for_index(self.to_disp(range.start)), b.top()),
+            point(b.left() + line.x_for_index(self.to_disp(range.end)), b.bottom()),
         ))
     }
     fn character_index_for_point(&mut self, p: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
         let local = self.last_bounds?.localize(&p)?;
         let i = self.last_layout.as_ref()?.index_for_x(p.x - local.x)?;
-        Some(self.to_utf16(i))
+        Some(self.to_utf16(self.from_disp(i)))
+    }
+}
+
+/// 내용 s 의 바이트 위치 i → 가려 그린 글('•' 반복)의 바이트 위치
+fn masked_pos(s: &str, i: usize) -> usize {
+    s[..i].chars().count() * MASK.len()
+}
+/// 가려 그린 글의 바이트 위치 → 내용의 바이트 위치 (넘치면 끝)
+fn content_pos(s: &str, i: usize) -> usize {
+    s.char_indices().nth(i / MASK.len()).map_or(s.len(), |(b, _)| b)
+}
+
+#[test]
+fn masked_offsets() {
+    let s = "a한b"; // 바이트 0,1,4 / 그린 글 0,3,6
+    assert_eq!(masked_pos(s, 4), 6);
+    assert_eq!(content_pos(s, 6), 4);
+    assert_eq!(content_pos(s, 9), s.len());
+    for i in [0, 1, 4, 5] {
+        assert_eq!(content_pos(s, masked_pos(s, i)), i);
     }
 }
 
@@ -325,11 +369,14 @@ impl Element for TextElement {
         let style = window.text_style();
         let (text, color) = if input.content.is_empty() {
             (input.placeholder.clone(), theme::muted().into())
+        } else if input.masked {
+            (MASK.repeat(input.content.chars().count()).into(), style.color)
         } else {
             (input.content.clone(), style.color)
         };
         let run = TextRun { len: text.len(), font: style.font(), color, background_color: None, underline: None, strikethrough: None };
-        let runs = match input.marked_range.as_ref() {
+        let marked = input.marked_range.as_ref().map(|m| input.to_disp(m.start)..input.to_disp(m.end));
+        let runs = match marked.as_ref() {
             Some(m) => vec![
                 TextRun { len: m.start, ..run.clone() },
                 TextRun {
@@ -348,12 +395,12 @@ impl Element for TextElement {
         let line = window.text_system().shape_line(text, font_size, &runs, None);
         let sel = input.selected_range.clone();
         let (selection, cursor) = if sel.is_empty() {
-            let x = line.x_for_index(input.cursor());
+            let x = line.x_for_index(input.to_disp(input.cursor()));
             (None, Some(fill(Bounds::new(point(bounds.left() + x, bounds.top()), size(px(2.), bounds.size.height)), gpui::rgb(0x3b82f6))))
         } else {
             let q = Bounds::from_corners(
-                point(bounds.left() + line.x_for_index(sel.start), bounds.top()),
-                point(bounds.left() + line.x_for_index(sel.end), bounds.bottom()),
+                point(bounds.left() + line.x_for_index(input.to_disp(sel.start)), bounds.top()),
+                point(bounds.left() + line.x_for_index(input.to_disp(sel.end)), bounds.bottom()),
             );
             (Some(fill(q, gpui::rgba(0x3b82f650))), None)
         };
@@ -400,6 +447,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::enter))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))

@@ -89,6 +89,10 @@ pub fn warn() -> Rgba {
 pub fn danger() -> Rgba {
     pick(0xf87171, 0xdc2626)
 }
+/// 되돌릴 수 없는 일에 대한 강한 경고 (짙은 빨강, 굵게 쓰는 문장용)
+pub fn critical() -> Rgba {
+    pick(0xf87171, 0x991b1b)
+}
 /// 코드 상자·뷰어 배경 (syntect base16-ocean.dark / .light 배경과 같은 색)
 pub fn code_bg() -> Rgba {
     pick(0x2b303b, 0xeff1f5)

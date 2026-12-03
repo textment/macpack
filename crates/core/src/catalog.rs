@@ -96,6 +96,8 @@ pub fn default_catalog() -> Vec<Item> {
         item!("asc_keys_home", "App Store Connect API keys (~/private_keys)", Secrets, "private_keys", true),
         item!("asc_keys_hidden", "App Store Connect API keys (~/.private_keys)", Secrets, ".private_keys", true),
         item!("gnupg", tr(M::ItemGnupg), Secrets, ".gnupg", true),
+        // 시리얼 키 보관함 (이미 age 로 암호화된 파일, 앱의 '시리얼' 탭에서 관리)
+        item!("serials", tr(M::ItemSerials), Secrets, crate::vault::VAULT_REL, true),
         item!("zshrc", ".zshrc", Shell, ".zshrc", false),
         item!("zprofile", ".zprofile", Shell, ".zprofile", false),
         item!("zshenv", ".zshenv", Shell, ".zshenv", false),
