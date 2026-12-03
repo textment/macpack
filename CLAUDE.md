@@ -17,8 +17,9 @@ macOS 설정 파일 백업·복원 GUI (Rust + gpui 0.2.2). 사용자 소개·�
 - 백업 대상은 일반 파일·디렉터리·심볼릭 링크만(소켓·FIFO·디바이스 건너뜀, `~/.ssh/agent`·`~/.gnupg/S.*` 때문). `.DS_Store` 제외. 읽기 실패는 건너뛰고 `BackupResult.skipped` 에 기록.
 - Brewfile: 백업 때 임시 폴더에 `brew bundle dump` → 아카이브엔 `.Brewfile`, 복원 후 `brew bundle --global`. brew 는 `brew_bin()`(GUI 앱은 셸 PATH 없음).
 - 로그인 키체인(`KEYCHAIN_ID`): 원본 `~/Library/Keychains/login.keychain-db` 를 아카이브엔 `MacPack-login.keychain-db` 로 담아, 복원 때 사용 중인 키체인을 덮어쓰지 않는다. 사용자가 Finder 에서 열고 이전 Mac 로그인 암호로 잠금 해제.
+- 백업 탭 선택: 설정 파일 `selection`(core `selection.rs`)에 끈 항목 id·뺀 하위 파일만 저장 → 새 버전에 생긴 항목은 켜진 채로. 형식이 다르거나 깨졌으면 전체 선택, 이 버전에 없는 id 는 건너뛰고 상태줄에 안내 (앱은 멈추지 않음). 저장은 render 에서 바뀌었을 때만.
 - 사용자 지정 항목: id `custom:<경로>`, 홈 폴더 안만, 설정 파일 `custom_paths`(줄마다 `경로\t이름`).
-- 설정 파일은 `~/Library/Application Support/MacPack/` 아래 (`language`, `theme`, `output_dir`, `viewer`, `custom_paths`, `serials.age`).
+- 설정 파일은 `~/Library/Application Support/MacPack/` 아래 (`language`, `theme`, `output_dir`, `viewer`, `custom_paths`, `selection`, `serials.age`).
 
 ## 코드 규칙
 - **문자열**: `i18n.rs` 의 `msgs!` 에 10개 언어(en, ko, ja, zh-Hans, zh-Hant, es, de, fr, ru, it) 모두. `tr(M::X)`, 인자는 `trf(M::X, &[..])` 의 `{0}`.
@@ -47,7 +48,6 @@ macOS 설정 파일 백업·복원 GUI (Rust + gpui 0.2.2). 사용자 소개·�
 1. 전체 디스크 접근 권한 안내: `.ssh`/`.gnupg` 권한 오류 시 UI 안내.
 2. 복원 UX: 덮어쓰기 대상 미리보기, 충돌 정책 선택(Skip/BackupExisting/Overwrite).
 3. 큰 디렉터리 백업 진행률, 제외 패턴(`.git`, `node_modules`).
-4. 선택 항목 영속화.
-5. 암호 메모리 처리(osascript stdout 이 잠시 평문 문자열, 앱 암호·시리얼 키 목록은 앱이 켜져 있는 동안 메모리에).
-6. GPG 키링 복원 후 권한(0700)·gpg-agent 상태 점검.
+4. 암호 메모리 처리(osascript stdout 이 잠시 평문 문자열, 앱 암호·시리얼 키 목록은 앱이 켜져 있는 동안 메모리에).
+5. GPG 키링 복원 후 권한(0700)·gpg-agent 상태 점검.
 - 실기 확인 대기: 수정 후 Mac 에서 백업 → 복원 전체 흐름.

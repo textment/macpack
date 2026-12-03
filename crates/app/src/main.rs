@@ -11,6 +11,7 @@ use macpack_core::{
     backup::{backup, backup_size, generate, BackupOptions},
     catalog::{category_of, custom_item, default_catalog, detect, export_app_installed, export_guide, label_of, Category, Item, is_generated, CUSTOM_PREFIX},
     paths::ensure_safe_relative,
+    selection,
     i18n::{set_lang, tr, trf, Lang, M},
     manifest::ManifestItem,
     restore::{extract_file, is_encrypted, is_pref_plist, read_manifest, restore, Conflict, RestoreOptions},
@@ -69,6 +70,8 @@ struct MacPack {
     custom_sizes: HashMap<&'static str, u64>,
     /// 백업에서 뺄 HOME 기준 경로 (예: .ssh/id_old, Library/LaunchAgents/foo.plist)
     excluded: HashSet<PathBuf>,
+    /// 마지막으로 파일에 쓴 선택 상태 (바뀔 때만 다시 쓴다)
+    saved_selection: String,
     /// 사용자가 추가한 항목 (설정 파일 `custom_paths`)
     custom: Vec<Item>,
     /// 사용자 지정 항목의 이름 입력란. 사용자 지정 그룹을 처음 그릴 때 만든다.
@@ -123,8 +126,8 @@ impl MacPack {
             }
         })
         .detach();
-        // 민감 항목은 기본 선택하되, 암호화를 기본 ON 으로 둔다.
-        let selected = items.iter().map(|i| i.id).collect();
+        // 지난번 선택을 되살린다. 읽을 수 없거나 이 버전에 없는 항목이 있으면 상태줄에 안내 (종료하지 않음)
+        let (selected, excluded, sel_note) = load_selection(&items);
         let sub_files = items
             .iter()
             .filter(|i| EXPANDABLE.contains(&i.id))
@@ -136,7 +139,8 @@ impl MacPack {
             sub_files,
             binary: HashMap::new(),
             custom_sizes: HashMap::new(),
-            excluded: HashSet::new(),
+            excluded,
+            saved_selection: String::new(),
             open: HashSet::new(),
             backup_group: None,
             home,
@@ -150,7 +154,7 @@ impl MacPack {
             serials_status: "".into(),
             revealed: HashSet::new(),
             lock_status: "".into(),
-            backup_status: tr(M::StatusPickItems).into(),
+            backup_status: sel_note.unwrap_or_else(|| tr(M::StatusPickItems).to_string()).into(),
             restore_status: tr(M::StatusOpenArchive).into(),
             help_status: "".into(),
             help_group: None,
@@ -222,6 +226,19 @@ impl MacPack {
     }
 
     /// 사용자 지정 항목의 이름 입력란 (없으면 만들고, 바뀔 때마다 저장하게 구독)
+    /// 선택(끈 항목·뺀 하위 파일)이 바뀌었으면 설정 파일에 쓴다. 선택을 바꾸는 곳이 많아 그릴 때 한 번에 확인한다.
+    /// ponytail: 그릴 때마다 작은 글을 만들어 비교. 항목이 수천 개가 되면 바꾸는 곳에서 표시하는 방식으로
+    fn save_selection(&mut self) {
+        let off = self.items.iter().map(|i| i.id).filter(|id| !self.selected.contains(id));
+        let text = selection::format(off, self.excluded.iter().map(PathBuf::as_path));
+        if text != self.saved_selection {
+            if let Some(f) = settings_file("selection") {
+                let _ = std::fs::create_dir_all(f.parent().unwrap()).and_then(|_| std::fs::write(&f, &text));
+            }
+            self.saved_selection = text;
+        }
+    }
+
     fn custom_input(&mut self, it: &Item, cx: &mut Context<Self>) -> Entity<TextInput> {
         if let Some(e) = self.inputs.get(it.id) {
             return e.clone();
@@ -374,10 +391,17 @@ impl MacPack {
             // 앱 암호로 먼저 열어 보고, 다른 암호로 잠긴 백업(이전 Mac·암호 변경 전)이면 그때 묻는다
             let mut passphrase = is_encrypted(&path).then(|| app_pw.clone());
             let m = match read_manifest(&path, passphrase.as_ref()) {
+                // 틀리면 취소할 때까지 다시 묻는다 (백업을 만들 때 쓰던 암호를 떠올리며 여러 번 시도할 수 있게)
                 Err(e) if passphrase.is_some() && is_wrong_pass(&e) => {
-                    let p = mac::ask_passphrase(tr(M::AskOldPass)).ok_or(tr(M::Cancelled).to_string())?;
-                    passphrase = Some(SecretString::from(p));
-                    read_manifest(&path, passphrase.as_ref())
+                    let mut prompt = tr(M::AskOldPass);
+                    loop {
+                        let p = mac::ask_passphrase(prompt).ok_or(tr(M::Cancelled).to_string())?;
+                        passphrase = Some(SecretString::from(p));
+                        match read_manifest(&path, passphrase.as_ref()) {
+                            Err(e) if is_wrong_pass(&e) => prompt = tr(M::AskOldPassRetry),
+                            r => break r,
+                        }
+                    }
                 }
                 r => r,
             }
@@ -933,11 +957,15 @@ impl gpui::AssetSource for Assets {
         Ok(match path {
             "icons/folder.svg" => Some(include_bytes!("../assets/icons/folder.svg").as_slice().into()),
             "icons/help.svg" => Some(include_bytes!("../assets/icons/help.svg").as_slice().into()),
+            "icons/eye.svg" => Some(include_bytes!("../assets/icons/eye.svg").as_slice().into()),
+            "icons/eye-off.svg" => Some(include_bytes!("../assets/icons/eye-off.svg").as_slice().into()),
+            "icons/copy.svg" => Some(include_bytes!("../assets/icons/copy.svg").as_slice().into()),
+            "icons/trash.svg" => Some(include_bytes!("../assets/icons/trash.svg").as_slice().into()),
             _ => None,
         })
     }
     fn list(&self, _: &str) -> gpui::Result<Vec<SharedString>> {
-        Ok(vec!["icons/folder.svg".into(), "icons/help.svg".into()])
+        Ok(["folder", "help", "eye", "eye-off", "copy", "trash"].map(|n| format!("icons/{n}.svg").into()).to_vec())
     }
 }
 
@@ -983,6 +1011,7 @@ fn button(id: &'static str, label: &'static str, primary: bool) -> gpui::Statefu
 impl Render for MacPack {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         theme::apply(cx);
+        self.save_selection();
         // 포커스된 요소가 사라지면(예: '제거') 창 루트로 돌려 Tab·단축키가 계속 동작하게
         if w.focused(cx).is_none() {
             w.focus(&self.focus);
@@ -1692,7 +1721,8 @@ impl MacPack {
                     .child(div().w(px(200.)).flex_none().truncate().child(app.clone()))
                     // 기본은 가림 (길이도 드러나지 않게 고정 길이). 복사는 가린 채로도 된다.
                     .child(code_box(if shown { key.clone() } else { "•".repeat(12) }))
-                    .child(mini_btn(format!("sshow-{i}"), tr(if shown { M::Hide } else { M::View })).flex_none().on_click(
+                    .child(icon_btn(format!("sshow-{i}"), if shown { "icons/eye-off.svg" } else { "icons/eye.svg" },
+                        tr(if shown { M::Hide } else { M::View })).flex_none().on_click(
                         cx.listener(move |this, _, _, cx| {
                             if !this.revealed.remove(&i) {
                                 this.revealed.insert(i);
@@ -1700,12 +1730,12 @@ impl MacPack {
                             cx.notify();
                         }),
                     ))
-                    .child(mini_btn(format!("scopy-{i}"), tr(M::Copy)).flex_none().on_click(cx.listener(move |this, _, _, cx| {
+                    .child(icon_btn(format!("scopy-{i}"), "icons/copy.svg", tr(M::Copy)).flex_none().on_click(cx.listener(move |this, _, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(key.clone()));
                         this.serials_status = trf(M::SerialCopied, &[&app]).into();
                         cx.notify();
                     })))
-                    .child(mini_btn(format!("sdel-{i}"), tr(M::Delete)).flex_none().on_click(cx.listener(move |this, _, _, cx| {
+                    .child(icon_btn(format!("sdel-{i}"), "icons/trash.svg", tr(M::Delete)).flex_none().on_click(cx.listener(move |this, _, _, cx| {
                         this.remove_serial(i, cx);
                     }))),
             );
@@ -2842,6 +2872,25 @@ impl Tabbable for Stateful<Div> {
 /// 언어 설정 파일: 언어 태그 한 줄 (없으면 시스템 기본값)
 /// 설정 파일 (~/Library/Application Support/MacPack/<name>): 값 한 줄
 /// 기본 카탈로그 중 있는 것 + 사용자 정의 항목 중 있는 것 (목록은 그대로 저장돼 있어 다시 생기면 다시 보임)
+/// 저장된 선택을 읽어 (선택, 뺀 하위 파일, 안내 문구). 파일이 없으면 전체 선택.
+/// 형식이 다르거나 깨졌으면 전체 선택으로 시작하고, 이 버전에 없는 항목은 건너뛰고 알린다.
+fn load_selection(items: &[Item]) -> (HashSet<&'static str>, HashSet<PathBuf>, Option<String>) {
+    let all = || items.iter().map(|i| i.id).collect();
+    let text = match settings_file("selection").map(std::fs::read_to_string) {
+        None => return (all(), HashSet::new(), None),
+        Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => return (all(), HashSet::new(), None),
+        Some(Err(_)) => return (all(), HashSet::new(), Some(tr(M::SelectionUnreadable).to_string())),
+        Some(Ok(t)) => t,
+    };
+    let Some(saved) = selection::parse(&text) else {
+        return (all(), HashSet::new(), Some(tr(M::SelectionUnreadable).to_string()));
+    };
+    let unknown = selection::unknown_ids(&saved);
+    let note = (!unknown.is_empty()).then(|| trf(M::SelectionSkipped, &[&unknown.len(), &unknown.join(", ")]));
+    let selected = items.iter().map(|i| i.id).filter(|id| !saved.off.iter().any(|o| o == id)).collect();
+    (selected, saved.excluded.into_iter().collect(), note)
+}
+
 fn all_items(home: &Path, custom: &[Item]) -> Vec<Item> {
     let mut v = detect(home);
     v.extend(custom.iter().filter(|i| i.exists(home)).cloned());
